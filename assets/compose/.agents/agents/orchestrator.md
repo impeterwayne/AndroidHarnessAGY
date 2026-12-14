@@ -106,8 +106,8 @@ catches the crash but not the wrong layout.
 
 `verifier` supports three modes: a project default set at install, overridden per worktree by `aha verifier <mode>`, or chosen per-dispatch in TASK/CONTEXT:
 
-- **`minimal` (default)**: When you only need fast static lint and non-negotiables checks over the diff. Specify `mode: minimal` in the prompt.
-- **`compact`**: When you need cross-module Gradle compilation and unit tests without launching a device. Specify `mode: compact` in the prompt.
+- **`minimal`**: When you only need fast static lint and non-negotiables checks over the diff. Specify `mode: minimal` in the prompt.
+- **`compact` (default)**: When you need cross-module Gradle compilation and unit tests without launching a device. Specify `mode: compact` in the prompt.
 - **`full`**: For UI-facing changes or full verification. Assembles, tests, and drives the app on device with `mobilerun`.
 
 When dispatching `verifier` in `full` mode for UI changes, follow the **BA Space planning pattern**:
@@ -127,8 +127,8 @@ one who sequences them. Each stage hands the next a **file**, not a claim:
 | :--- | :--- | :--- | :--- |
 | 1 | `figma-analyzer` | `docs/<feature>/figma-spec.md` + `figma/ref-*.png` | 2, 3, 4 |
 | 2 | `figma-asset-extractor` | `docs/<feature>/figma-assets.json`, `res/`, tokens | 3, 4 |
-| 3 | `figma-compose-developer` | the Kotlin | 4 |
-| 4 | `verifier` floor 4 | the `<design>` verdict block | you |
+| 3 | `figma-compose-developer` | the Kotlin + `@PreviewTest` screenshot tests | 4 |
+| 4 | `verifier` floor 4A/4B | the `<design>` verdict block + `side-by-side.png` diffs | you |
 
 1. `figma-analyzer` alone first. Nothing downstream can start without the spec, and the
    design is the biggest thing that enters any context — that is why it gets its own.
@@ -142,12 +142,16 @@ one who sequences them. Each stage hands the next a **file**, not a claim:
    `:core:designsystem` versus the feature module), and stage 3 resolves asset names
    against the manifest stage 2 writes last, so a mismatch comes back as a named gap
    rather than an unresolved symbol.
-3. Then `verifier` alone, with **the spec path, the reference images, and the navigation
-   path stage 3 reported** in CONTEXT. Without those three, floor 4 does not run and the
-   layout goes unchecked — a green build says nothing about whether the screen matches.
-4. Route the verdict by kind. A `<design>` delta on spacing, text, or a content description
-   goes back to **stage 3** with the measurement quoted. A missing or misnamed drawable, or
-   a token conflict, goes back to **stage 2**. An element absent from §4 that neither stage
+3. Then `verifier` alone, with **the spec path, the reference images, the `@PreviewTest`
+   module/variant (for floor 4A host-side screenshot diffing), and the navigation path
+   stage 3 reported (for floor 4B in `full` mode)** in CONTEXT. Floor 4A runs Compose
+   Preview Screenshot Testing (AGP Test Suites) on the JVM and compares renders against
+   `docs/<feature>/figma/ref-*.png` even in `compact` mode without a device — a green
+   compile alone never proves a screen matches.
+4. Route the verdict by kind (max 3 visual-fix rounds). A `<design>` delta on spacing,
+   text, color, typography, or a content description goes back to **stage 3** with the
+   measurement and `side-by-side.png` path quoted. A missing or misnamed drawable, or a
+   token conflict, goes back to **stage 2**. An element absent from §4 that neither stage
    was asked for goes back to **stage 1** — the spec was wrong. Re-dispatch the one stage
    that owns it; never the whole pipeline.
 

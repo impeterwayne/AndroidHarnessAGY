@@ -58,7 +58,7 @@ If there are no testing frameworks, and the user didn't specify any preference, 
 - Jacoco for test coverage
 - For UI tests: if the project has views, Espresso. If it's fully Compose, use the Compose Testing APIs.
 - Robolectric to run UI Tests
-- Compose Preview Screenshot Testing tool for screenshot tests - check [setup documentation](references/android/studio/preview/compose-screenshot-testing.md) and follow it strictly.
+- Compose Preview Screenshot Testing tool for screenshot tests — prefer AGP Test Suites ([AGP test suites setup](references/android/studio/preview/compose-screenshot-testing-with-testsuites.md)) on AGP 9.5+, or fall back to the legacy standalone plugin ([legacy setup](references/android/studio/preview/compose-screenshot-testing.md)) on AGP 8.5–9.4. Follow the selected guide strictly.
 - Dropshots for device screenshot tests
 - If a mocking framework is necessary, install Mockk (`io.mockk:mockk`). Do not install it unless it is clearly necessary.
 

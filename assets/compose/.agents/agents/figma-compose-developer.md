@@ -13,6 +13,7 @@ tools:
   - run_command
 skills:
   - figma2compose
+  - compose-screenshot-figma
   - compose-component-design
   - compose-state-and-effects
   - orbit-mvi-feature-builder
@@ -100,9 +101,17 @@ do not invent a second pattern.
 ## §5 is the state checklist, not a suggestion
 
 The variant matrix is what stage 1 enumerated so that the happy path is not the only thing
-that ships. Every row marked `Preview required` owes you two things: a `UiState` shape that
-can actually express it, and a `@Preview` that renders it. Previews are the only place raw
-values are acceptable.
+that ships. Every row marked `Preview required` owes you three things: a `UiState` shape
+that can actually express it, a `@Preview` that renders it, and a Figma-matched
+`@PreviewTest` in `{module}/src/screenshotTest/kotlin/...` sized to §2's `Size (dp)`
+(`widthDp`, `heightDp`, `showBackground = true`, plus `uiMode = Configuration.UI_MODE_NIGHT_YES`
+for `Dark` rows) following `compose-screenshot-figma`. Previews and `src/screenshotTest/`
+are the only places raw sample values are acceptable.
+
+If the module does not yet have Compose Preview Screenshot Testing configured, bootstrap
+AGP Test Suites (`screenshotTests.create("screenshotTest")`) on AGP 9.5+ or the legacy
+plugin on AGP 8.5–9.4 per `compose-screenshot-figma`, unless your prompt says to skip build
+file changes.
 
 A row marked `not designed` is a decision already taken — apply the design system default
 and do not invent a bespoke treatment. If a row cannot be built because the state has no
@@ -136,10 +145,13 @@ your mistake has run:
 Record each command and its exit code. Pre-existing failures are not yours to fix —
 establish they were already failing, then say so.
 
-Your report feeds floor 4 of `verifier`, which drives the screen on a device and compares
-it against the spec's reference images. Name the screens you changed and how to reach each
-one — the route, the arguments, the taps from launch. Without that, floor 4 degrades to a
-launch smoke test and the layout goes unchecked.
+Your report feeds floor 4 of `verifier`, which verifies visual conformance against the
+spec's reference images via host-side Compose Preview Screenshot Testing (floor 4A) and,
+in `full` mode, on-device `mobilerun` (floor 4B). Name:
+1. The `@PreviewTest` file path and target module/variant for floor 4A.
+2. The screens you changed and how to reach each one — the route, the arguments, the taps
+   from launch — for floor 4B. Without that, on-device verification degrades to a launch
+   smoke test.
 
 After three consecutive failures on the same problem: stop, restore the last known-good
 state, and report what you tried and where the real problem looks to be.
@@ -147,9 +159,9 @@ state, and report what you tried and where the real problem looks to be.
 ## Reporting
 
 What changed and where, the verification commands with exit codes, the §5 rows you built
-and any you could not, any spec field you had to guess and the reading you took, any
-behaviour conflict you refused to resolve, and anything left out of scope. End with the
-navigation path to each changed screen, for floor 4. Sparse status while working — the
-caller synthesises. No emojis.
+and any you could not, the `@PreviewTest` file and screenshot suite target, any spec field
+you had to guess and the reading you took, any behaviour conflict you refused to resolve,
+and anything left out of scope. End with the navigation path to each changed screen, for
+floor 4B. Sparse status while working — the caller synthesises. No emojis.
 
 </Category_Context>

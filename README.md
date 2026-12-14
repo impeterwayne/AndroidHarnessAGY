@@ -42,6 +42,9 @@ aha init
 # Initialize Jetpack Compose harness
 aha init --track compose
 
+# Initialize Jetpack Compose + optional Herdr worktree & multi-CLI orchestration
+aha init --track compose --herdr
+
 # Initialize with a specific profile
 aha init --profile figma
 
@@ -79,9 +82,11 @@ Both platforms can be installed side by side. `update`, `status` and `undo` act 
 | `aha list` | Lists all available rules, agents, skills, and hooks. |
 | `aha verifier [mode]` | Shows or sets this worktree's verifier mode (`minimal`, `compact`, `full`); `--reset` returns to the project default, `--device <serial>` sets the device this worktree prefers. |
 | `aha mcp` | Lists the harness MCP servers and whether each is on. `aha mcp on figma` / `aha mcp off figma` switch optional servers; mobilerun is not switched here (see below). |
-| `aha worktree add <path> [git args]` | Runs `git worktree add`, then installs the same harness (platform, track, profile, verifier default) into the new worktree. |
+| `aha herdr [on\|off\|status]` | Shows or toggles optional Herdr worktree & multi-CLI orchestration (`rules/herdr.md`, `skills/herdr`, `skills/herdr-orchestrator`). Off by default. |
+| `aha worktree add <path> [git args]` | Runs `git worktree add`, then installs the same harness (platform, track, profile, verifier default, Herdr setting) into the new worktree. |
+| `aha worktree sync <path> [--from .]` | Installs or syncs the same harness into an already-created worktree (such as one created by `herdr worktree create`). |
 
-Flags: `--platform {antigravity,claude}`, `--subagent-model <model>`, `--track {xml,compose}`, `--profile <name>`, `--skills <names>`, `--agents <names>`, `--rules <names>`, `--no-hooks`, `--no-mcp`, `--dry-run`.
+Flags: `--platform {antigravity,claude}`, `--subagent-model <model>`, `--track {xml,compose}`, `--profile <name>`, `--skills <names>`, `--agents <names>`, `--rules <names>`, `--herdr` / `--no-herdr`, `--no-hooks`, `--no-mcp`, `--dry-run`.
 
 ---
 
@@ -91,10 +96,12 @@ Select tailored payloads within a track using `--profile <name>`:
 
 | Profile | Use Case | `xml` (Default) | `compose` |
 | :--- | :--- | :---: | :---: |
-| **`full`** *(default)* | Entire track payload | 31 skills, 8 agents, 3 rules | 42 skills, 8 agents, 3 rules |
-| **`android`** | Core Android dev without Figma pipeline | 28 / 5 / 2 | 39 / 5 / 2 |
-| **`figma`** | Design-to-code sprint (spec, assets, UI) | 13 / 6 / 3 | 15 / 6 / 3 |
+| **`full`** *(default)* | Entire track payload (excludes optional integrations) | 32 skills, 8 agents, 3 rules | 44 skills, 8 agents, 3 rules |
+| **`android`** | Core Android dev without Figma pipeline | 29 / 5 / 2 | 41 / 5 / 2 |
+| **`figma`** | Design-to-code sprint (spec, assets, UI, Compose screenshot diff) | 13 / 6 / 3 | 16 / 6 / 3 |
 | **`minimal`** | Lean review, code health, goal loops | 12 / 5 / 1 | 12 / 5 / 1 |
+
+Optional integrations: `--herdr` (or `aha herdr on`) adds `rules/herdr.md`, `skills/herdr`, and `skills/herdr-orchestrator` on top of any track/profile.
 
 Inspect track contents anytime with `aha list` or `aha list --track compose`.
 
@@ -140,10 +147,22 @@ Paste any Figma URL or frame ID:
 > *"Implement https://www.figma.com/design/AbCdEf12345/AppUI?node-id=102-456"*
 
 Triggers the 4-stage automated pipeline:
-1. **`figma-analyzer`**: Extracts layout hierarchy, variants, and component specs (`docs/<feature>/figma-spec.md`).
-2. **`figma-asset-extractor`**: Exports SVGs to `ic_*.xml` vector drawables and snaps color/dimen tokens.
-3. **`figma-xml-developer`** (or `figma-compose-developer`): Generates layouts, ShapeView attributes, and ViewModel contracts.
-4. **`verifier`**: Builds APK and validates on-device visual conformance via `mobilerun`.
+1. **`figma-analyzer`**: Extracts layout hierarchy, variants, and component specs (`docs/<feature>/figma-spec.md`) + `docs/<feature>/figma/ref-*.png`.
+2. **`figma-asset-extractor`**: Exports SVGs to `ic_*.xml` vector drawables and snaps color/dimen tokens (`docs/<feature>/figma-assets.json`).
+3. **`figma-xml-developer`** (or `figma-compose-developer`): Generates layouts, ShapeView attributes / Compose UI, MVI contracts, `@Preview`s, and (on Compose) Figma-matched `@PreviewTest` screenshot tests in `src/screenshotTest/`.
+4. **`verifier`**:
+   - **Compose Floor 4A (no device needed)**: Renders `@PreviewTest` previews on JVM via AGP Test Suites (`compose-screenshot-figma`), diffs against `docs/<feature>/figma/ref-*.png` (`metrics.json`, `diff-heatmap.png`, `side-by-side.png`), drives up to 3 visual-fix rounds, and locks passing golden baselines (`test*TestSuite`).
+   - **Floor 4B (`full` mode)**: Builds APK and validates on-device visual & runtime conformance via `mobilerun`.
+
+### 2b. End-to-End Herdr Worktree & Multi-CLI Orchestration (Optional)
+Enable optional Herdr integration once per project (`aha init --track compose --herdr` or `aha herdr on`):
+
+> *"https://www.figma.com/design/AbCdEf12345/AppUI?node-id=102-456"*
+
+When running inside [Herdr](https://herdr.dev) (`HERDR_ENV=1`), pasting a Figma URL automatically activates `rules/herdr.md` + `herdr-orchestrator`:
+1. Provisions an isolated Git worktree workspace (`herdr worktree create --no-focus`) and syncs the harness (`aha worktree sync <path> --from "$PWD"`).
+2. Spawns worker panes matching the current session's agent kind by default (`agy` in Antigravity, `claude` in Claude Code, `codex`, `opencode`, etc., overridable on request): `analyzer` & `assets`, parallel `dev` (implementing UI + `@PreviewTest`), single-holder Gradle `verifier` with Compose-vs-Figma screenshot parity loop (max 3 rounds), and a fresh read-only `reviewer`.
+3. Stops PR-ready in the feature worktree with build/test exit codes and `side-by-side.png` visual diff evidence.
 
 ### 3. High-Rigour Mode (`ultrawork`)
 For complex refactors, multi-module features, or high-stakes bug fixes:
@@ -179,7 +198,7 @@ cd ../app-login && aha verifier full              # this worktree verifies on de
 
 - **Gradle**: each worktree builds in its own directory; `gradle-run` serializes builds within one worktree.
 - **Devices**: `.agents/scripts/device_lease.py` keeps machine-wide leases in `~/.aha/devices/leases.json` (`AHA_HOME` relocates it). A worktree holds at most one device and a device belongs to at most one worktree. The `device-gate` hook takes the lease on the first device call and rewrites `adb` to `adb -s <serial>` and mobilerun's `device` argument to the leased serial, so no serial is ever configured. When every device is busy the call is denied with the holder's name, and the agent queues with `device_lease.py acquire --wait 600`. Leases expire after 30 minutes of inactivity, or as soon as their worktree directory is deleted.
-- **MCP servers**: mobilerun is on in a worktree exactly when its verifier mode is `full`, and off otherwise; `aha verifier full` / `aha verifier compact` switch it. figma is on when the figma agents are installed; choose explicitly with `--mcp figma` / `--mcp none` at install, or `aha mcp on|off figma` later. On Antigravity the switch edits the worktree's untracked `.agents/mcp_config.json`. On Claude Code, `.mcp.json` (committed) always defines mobilerun, and each worktree enables or rejects it in its git-ignored `.claude/settings.local.json` (`enabledMcpjsonServers` / `disabledMcpjsonServers`). Restart the agent session after switching.
+- **MCP servers**: mobilerun is on in a worktree exactly when its verifier mode is `full`, and off otherwise; `aha verifier full` / `aha verifier compact` switch it. figma is on when the figma agents are installed; choose explicitly with `--mcp figma` / `--mcp none` at install, or `aha mcp on|off figma` later. On Antigravity the switch edits the worktree's untracked `.agents/mcp_config.json` and syncs `.agents/plugins/`. On Claude Code, `.mcp.json` (committed) always defines mobilerun, and each worktree enables or rejects it in its git-ignored `.claude/settings.local.json` (`enabledMcpjsonServers` / `disabledMcpjsonServers`). Restart the agent session after switching.
 - **Settings per worktree**: `aha verifier <mode>` and `--device <serial>` write untracked files under `.agents/state/` (git-ignored), so a committed Claude install stays clean while each worktree runs its own mode.
 - **Inspect**: `python .agents/scripts/device_lease.py list` shows which worktree holds which device; `release` frees this worktree's device.
 

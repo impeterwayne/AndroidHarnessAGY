@@ -33,7 +33,9 @@ Each stage hands the next a file, and each file has one owner:
 
 - `docs/<feature>/figma-spec.md` — stage 1. Shape fixed by
   `.agents/skills/figma-design-analyzer/references/figma-spec-template.md`.
-- `docs/<feature>/figma/ref-*.png` — stage 1. The reference images floor 4 compares against.
+- `docs/<feature>/figma/ref-*.png` — stage 1. The reference images floor 4 compares against
+  via host-side Compose Preview Screenshot Testing (`compose-screenshot-figma`) and, in
+  `full` mode, on-device `mobilerun`.
 - `docs/<feature>/figma-assets.json` — stage 2. Schema in
   `.agents/skills/figma-asset-extractor/references/asset-manifest.md`.
 

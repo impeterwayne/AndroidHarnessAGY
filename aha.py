@@ -38,11 +38,16 @@ git-excluded -- a Claude install is meant to be committed. Subagents are pinned 
     python aha.py list                available components and profiles
     python aha.py verifier [mode]     this worktree's verifier mode (and --device)
     python aha.py mcp [on|off <name>]  harness MCP servers (mobilerun follows the verifier)
+    python aha.py herdr [on|off|status]
+                                      optional Herdr worktree & multi-CLI integration
     python aha.py worktree add <path> [git args]
                                       git worktree add, then install the same harness
+    python aha.py worktree sync <path>
+                                      install/sync the same harness into an existing worktree
 
     aha init                          Views and XML layouts (the default)
     aha init --track compose          Jetpack Compose
+    aha init --track compose --herdr  Jetpack Compose + optional Herdr orchestration
     aha init --platform claude        Claude Code instead of Antigravity
 
 Stdlib only. Run `python aha.py <command> --help` for flags.
@@ -105,7 +110,7 @@ PLATFORM_LAYOUT = {
 }
 
 VERIFIER_MODES = ("minimal", "compact", "full")
-DEFAULT_VERIFIER_MODE = "minimal"
+DEFAULT_VERIFIER_MODE = "compact"
 VERIFIER_MODE = DEFAULT_VERIFIER_MODE
 
 # Per-worktree settings live under <harness>/state/, which is never installed,
@@ -126,6 +131,15 @@ MOBILERUN = "mobilerun"
 MCP_ALIASES = {"figma": "figma-mcp-android"}
 MCP_SERVERS: list[str] | None = None
 MOBILERUN_ON = False
+
+# Optional Herdr integration: off by default so projects not using Herdr receive
+# zero Herdr rules or skills. Opt in via `--herdr` at init/update or `aha herdr on`.
+HERDR_COMPONENTS: dict[str, set[str]] = {
+    "skills": {"herdr", "herdr-orchestrator"},
+    "rules": {"herdr"},
+    "agents": set(),
+}
+HERDR_ENABLED = False
 
 VERIFIER_MODE_START = "<!-- aha:verifier-mode:start -->"
 VERIFIER_MODE_END = "<!-- aha:verifier-mode:end -->"
@@ -241,6 +255,7 @@ PROFILES: dict[str, dict[str, dict[str, list[str]]]] = {
         "figma": {
             "skills": [
                 "figma-asset-extractor", "figma-design-analyzer", "figma2compose",
+                "compose-screenshot-figma",
                 "image-loading-landscapist", "styles", "lean", "lean-review",
                 "android-code-indexer", "android-resource-policy",
                 "compose-component-design", "compose-state-and-effects",
@@ -258,7 +273,8 @@ PROFILES: dict[str, dict[str, dict[str, list[str]]]] = {
                 "android-intent-security", "android-profiler", "android-resource-policy",
                 "appfunctions", "code-review", "compose-animations",
                 "compose-component-design", "compose-focus-navigation",
-                "compose-performance", "compose-state-and-effects",
+                "compose-performance", "compose-screenshot-figma",
+                "compose-state-and-effects",
                 "compose-ui-testing-patterns", "document_project", "edge-to-edge",
                 "gradle-run", "image-loading-landscapist", "kotlin-api-design",
                 "kotlin-compose-skills", "kotlin-concurrency-and-flow",
@@ -496,6 +512,21 @@ def render_digest(rel: str) -> str:
 # selection
 # --------------------------------------------------------------------------
 
+def is_herdr_component(kind: str, name: str) -> bool:
+    return name in HERDR_COMPONENTS.get(kind, set())
+
+
+def is_managed_herdr_file(rel: str) -> bool:
+    parts = rel.replace(os.sep, "/").split("/")
+    if len(parts) < 2:
+        return False
+    kind = parts[0]
+    if kind not in HERDR_COMPONENTS:
+        return False
+    name = parts[1][:-3] if parts[1].endswith(".md") and len(parts) == 2 else parts[1]
+    return is_herdr_component(kind, name)
+
+
 def resolve_selection(args) -> dict[str, set[str] | None]:
     """Map each component kind to the set of names to install, or None = all."""
     track_profiles = PROFILES[args.track]
@@ -506,21 +537,29 @@ def resolve_selection(args) -> dict[str, set[str] | None]:
 
     selection: dict[str, set[str] | None] = {}
     for kind in ("skills", "agents", "rules"):
+        available = set(components(kind))
+        herdr_set = HERDR_COMPONENTS.get(kind, set()) & available
         if getattr(args, "no_" + kind, False):
             selection[kind] = set()
             continue
         override = getattr(args, kind, None)
         if override:
             wanted = {n.strip() for n in override.split(",") if n.strip()}
-            available = set(components(kind))
             missing = sorted(wanted - available)
             if missing:
                 die(f"no such {kind}: {', '.join(missing)}")
+            if HERDR_ENABLED:
+                wanted |= herdr_set
             selection[kind] = wanted
         elif profile is not None:
-            selection[kind] = set(profile.get(kind, []))
+            wanted = set(profile.get(kind, []))
+            if HERDR_ENABLED:
+                wanted |= herdr_set
+            else:
+                wanted -= herdr_set
+            selection[kind] = wanted
         else:
-            selection[kind] = None
+            selection[kind] = available if HERDR_ENABLED else (available - herdr_set)
     return selection
 
 
@@ -552,6 +591,13 @@ def plan_files(selection: dict, include_hooks: bool, include_mcp: bool) -> list[
                 continue
             if rel == "mcp_config.json" and not include_mcp:
                 continue
+            if rel.startswith("plugins/"):
+                if PLATFORM == "claude" or not include_mcp:
+                    continue
+                parts = rel.split("/")
+                server = plugin_mcp_server(parts[1]) if len(parts) >= 3 else None
+                if server is not None and server not in wanted_mcp(MOBILERUN_ON):
+                    continue
             if not selected(rel, selection):
                 continue
             if PLATFORM == "claude" and rel in MERGEABLE:
@@ -793,6 +839,19 @@ def optional_mcp_servers() -> list[str]:
     return [n for n in source_mcp_servers() if n != MOBILERUN]
 
 
+def plugin_mcp_server(plugin_name: str) -> str | None:
+    """Map an Antigravity plugin dir under plugins/ to its MCP server name, if any."""
+    server = MCP_ALIASES.get(plugin_name, plugin_name)
+    return server if server in source_mcp_servers() else None
+
+
+def is_managed_plugin_file(rel: str) -> bool:
+    parts = rel.replace(os.sep, "/").split("/")
+    if len(parts) < 3 or parts[0] != "plugins":
+        return False
+    return PLATFORM == "claude" or plugin_mcp_server(parts[1]) is not None
+
+
 def mcp_short(name: str) -> str:
     return {full: short for short, full in MCP_ALIASES.items()}.get(name, name)
 
@@ -888,6 +947,103 @@ def sync_agy_mcp_config(target_agents: Path, manifest: dict, mobilerun: bool) ->
     return describe_mcp_changes(changes, rel)
 
 
+def refresh_git_exclude(target: Path, target_agents: Path, manifest: dict) -> None:
+    """Keep .git/info/exclude's aha block in sync when one is already present."""
+    if PLATFORM == "claude":
+        return
+    exclude_path = git_exclude_file(target)
+    if not exclude_path or not exclude_path.is_file():
+        return
+    existing = exclude_path.read_text(encoding="utf-8")
+    if EXCLUDE_BLOCK_START not in existing and LEGACY_EXCLUDE_BLOCK_START not in existing:
+        return
+    prefix = git_repo_prefix(target)
+    all_exclude = [
+        rel for rel in manifest.get("files", {})
+        if rel != ROOT_DOC_KEY and not rel.startswith("..") and (target_agents / rel).is_file()
+    ]
+    block, _ = build_exclude_block(prefix, sorted(all_exclude))
+    new_ex = splice_exclude_block(existing, block)
+    if new_ex != existing:
+        with exclude_path.open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(new_ex)
+
+
+def sync_agy_plugins(target: Path, target_agents: Path, manifest: dict, mobilerun: bool) -> dict[str, list[str]]:
+    """Sync Antigravity MCP plugin bundles under .agents/plugins/ with wanted_mcp."""
+    changes: dict[str, list[str]] = {"added": [], "refreshed": [], "removed": []}
+    plugins_root = SOURCE_AGENTS / "plugins"
+    if not plugins_root.is_dir():
+        return changes
+    files_map = manifest.setdefault("files", {})
+    wanted = set(wanted_mcp(mobilerun))
+    removed_files = False
+
+    for plugin_dir in sorted(plugins_root.iterdir()):
+        if not plugin_dir.is_dir() or plugin_dir.name.startswith("."):
+            continue
+        server = plugin_mcp_server(plugin_dir.name)
+        if server is None:
+            continue
+        if server in wanted:
+            added, refreshed = False, False
+            for dirpath, dirnames, filenames in os.walk(plugin_dir):
+                dirnames[:] = sorted(d for d in dirnames if not is_excluded(
+                    os.path.relpath(os.path.join(dirpath, d), SOURCE_AGENTS)))
+                for fn in sorted(filenames):
+                    rel = os.path.relpath(Path(dirpath) / fn, SOURCE_AGENTS).replace(os.sep, "/")
+                    if is_excluded(rel):
+                        continue
+                    dst = target_agents / rel
+                    data = render(rel)
+                    want_digest = hashlib.sha256(data).hexdigest()
+                    if not dst.is_file():
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        dst.write_bytes(data)
+                        shutil.copymode(source_path(rel), dst)
+                        files_map[rel] = sha256(dst)
+                        added = True
+                    elif rel in files_map and sha256(dst) == files_map[rel] and files_map[rel] != want_digest:
+                        dst.write_bytes(data)
+                        shutil.copymode(source_path(rel), dst)
+                        files_map[rel] = sha256(dst)
+                        refreshed = True
+            if added:
+                changes["added"].append(server)
+            elif refreshed:
+                changes["refreshed"].append(server)
+        else:
+            removed = False
+            prefix = f"plugins/{plugin_dir.name}/"
+            for rel in [r for r in list(files_map) if r.startswith(prefix)]:
+                dst = target_agents / rel
+                if dst.is_file():
+                    dst.unlink()
+                    removed_files = True
+                    removed = True
+                files_map.pop(rel, None)
+            if removed:
+                changes["removed"].append(server)
+
+    if removed_files:
+        prune_empty_dirs(target_agents)
+    if changes["added"] or changes["removed"]:
+        refresh_git_exclude(target, target_agents, manifest)
+    return changes
+
+
+def sync_agy_mcp(target: Path, target_agents: Path, manifest: dict, mobilerun: bool) -> str:
+    """Antigravity: sync both mcp_config.json and MCP plugin directories."""
+    rel = "mcp_config.json"
+    if rel not in manifest.get("files", {}) and not (target_agents / rel).is_file():
+        return f"{rel} not installed (--no-mcp)"
+    cfg_note = sync_agy_mcp_config(target_agents, manifest, mobilerun)
+    plugin_changes = sync_agy_plugins(target, target_agents, manifest, mobilerun)
+    if plugin_changes["added"] or plugin_changes["removed"]:
+        return f"{cfg_note}; {describe_mcp_changes(plugin_changes, 'plugins/')}"
+    return cfg_note
+
+
 def set_claude_mobilerun(target: Path, target_agents: Path, on: bool) -> str:
     """Claude: .mcp.json is committed, so each worktree enables or rejects mobilerun in
     its own git-ignored settings.local.json (enabledMcpjsonServers / disabledMcpjsonServers)."""
@@ -966,7 +1122,7 @@ def apply_mobilerun(target: Path, target_agents: Path, manifest: dict) -> str:
     on =effective_verifier_mode(target_agents, manifest.get("verifier_mode", DEFAULT_VERIFIER_MODE)) == "full"
     if PLATFORM == "claude":
         return set_claude_mobilerun(target, target_agents, on)
-    return sync_agy_mcp_config(target_agents, manifest, on)
+    return sync_agy_mcp(target, target_agents, manifest, on)
 
 
 # --------------------------------------------------------------------------
@@ -1278,18 +1434,24 @@ def do_install(args, updating: bool) -> int:
     # never in here: it is not ours to delete, only our block inside it is, and
     # `remove` is the command that takes that block back.
     stale = []
+    removed_managed = False
     if manifest:
         shipped = set(files) | {ROOT_DOC_KEY}
         for rel in manifest.get("files", {}):
             if rel not in shipped and (target_agents / rel).is_file() and rel not in state["modified"]:
+                if is_managed_plugin_file(rel) or (not HERDR_ENABLED and is_managed_herdr_file(rel)):
+                    if not args.dry_run:
+                        (target_agents / rel).unlink()
+                    removed_managed = True
+                    continue
                 stale.append(rel)
                 if not args.dry_run and args.prune:
                     (target_agents / rel).unlink()
 
-    if stale and args.prune and not args.dry_run:
+    if ((stale and args.prune) or removed_managed) and not args.dry_run:
         prune_empty_dirs(target_agents)
 
-    claude_notes, extra = [], {"mcp_servers": MCP_SERVERS}
+    claude_notes, extra = [], {"mcp_servers": MCP_SERVERS, "herdr": HERDR_ENABLED}
     if PLATFORM == "claude":
         claude_notes.append(wire_claude_settings(target_agents, not args.no_hooks, args.dry_run))
         mcp_added = (manifest or {}).get("mcp_added", [])
@@ -1348,6 +1510,7 @@ def do_install(args, updating: bool) -> int:
         print(f"  device       prefers {local_device} when free (this worktree only)")
     if not args.no_mcp:
         print(f"  mcp          {mcp_summary(MCP_SERVERS, MOBILERUN_ON)}")
+    print(f"  herdr        {'on' if HERDR_ENABLED else 'off'}")
     print(f"  {verb:<12} {len(written)} file(s)"
           + (f", {unchanged_n} already current" if unchanged_n else ""))
     if root_doc == "created":
@@ -1412,6 +1575,7 @@ def do_status(args) -> int:
             print(f"  this worktree {label} {value}")
     if "mcp_servers" in manifest or PLATFORM != "claude" or manifest.get("mcp_added"):
         print(f"  mcp          {mcp_summary(manifest.get('mcp_servers'), MOBILERUN_ON)}")
+    print(f"  herdr        {'on' if manifest.get('herdr') else 'off'}")
 
     now = source_commit()
     if manifest.get("commit") not in (now, "unknown"):
@@ -1653,36 +1817,153 @@ def do_mcp(args) -> int:
         note, manifest["mcp_added"] = merge_claude_mcp(
             target, manifest.get("mcp_added", []), wanted_mcp(True), dry_run=False)
     else:
-        note = sync_agy_mcp_config(target_agents, manifest, mode == "full")
+        note = sync_agy_mcp(target, target_agents, manifest, mode == "full")
     write_json(target_agents / MANIFEST_NAME, manifest)
     print(f"{', '.join(mcp_short(n) for n in names)} {args.action}: {note}")
     print("restart the agent session to load the change")
     return 0
 
 
-def do_worktree(args) -> int:
-    """`git worktree add`, then install the same harness into the new worktree."""
-    source = Path(args.source).resolve()
-    manifest = read_manifest(source / HARNESS_DIR)
+def herdr_source_files() -> list[str]:
+    files = []
+    for dirpath, dirnames, filenames in os.walk(SOURCE_AGENTS):
+        dirnames[:] = sorted(d for d in dirnames if not is_excluded(
+            os.path.relpath(os.path.join(dirpath, d), SOURCE_AGENTS)))
+        for fn in sorted(filenames):
+            rel = os.path.relpath(Path(dirpath) / fn, SOURCE_AGENTS).replace(os.sep, "/")
+            if not is_excluded(rel) and is_managed_herdr_file(rel):
+                files.append(rel)
+    return sorted(files)
+
+
+def probe_herdr_cli() -> tuple[str | None, str | None]:
+    binary = shutil.which("herdr")
+    if not binary:
+        return None, None
+    try:
+        out = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=5)
+        version = out.stdout.strip() if out.returncode == 0 else None
+    except Exception:
+        version = None
+    return binary, version
+
+
+def do_herdr(args) -> int:
+    """Show, enable, or disable optional Herdr worktree & multi-CLI orchestration."""
+    target = Path(args.target).resolve()
+    target_agents = target / HARNESS_DIR
+    manifest = read_manifest(target_agents)
     if not manifest:
-        die(f"no harness installed at {source} -- run this from a worktree that has one")
+        die(f"no harness found at {target} -- run 'aha init' first")
+
+    global SUBAGENT_MODEL, VERIFIER_MODE, MCP_SERVERS, MOBILERUN_ON
+    SUBAGENT_MODEL = manifest.get("subagent_model") or DEFAULT_SUBAGENT_MODEL
+    VERIFIER_MODE = manifest.get("verifier_mode", DEFAULT_VERIFIER_MODE)
+    MCP_SERVERS = manifest.get("mcp_servers")
+    MOBILERUN_ON = effective_verifier_mode(target_agents, VERIFIER_MODE) == "full"
+
+    managed = herdr_source_files()
+    files_map = manifest.setdefault("files", {})
+    enabled = bool(manifest.get("herdr", False))
+    binary, version = probe_herdr_cli()
+
+    if args.action in (None, "status"):
+        installed = [rel for rel in managed if (target_agents / rel).is_file()]
+        print(f"herdr integration: {'on' if enabled else 'off'}  (target: {target})")
+        print(f"herdr files:       {len(installed)}/{len(managed)} installed")
+        if binary:
+            print(f"herdr cli:         {version or 'installed'} ({binary})")
+        else:
+            print("herdr cli:         not found on PATH (install from https://herdr.dev)")
+        if not enabled:
+            print("enable with:       aha herdr on")
+        return 0
+
+    if args.action == "on":
+        written, skipped = 0, []
+        for rel in managed:
+            dst = target_agents / rel
+            data = render(rel)
+            want = hashlib.sha256(data).hexdigest()
+            if (rel in files_map and dst.is_file()
+                    and sha256(dst) != files_map[rel] and not args.force):
+                skipped.append(rel)
+                continue
+            if dst.is_file() and sha256(dst) == want:
+                files_map[rel] = want
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(data)
+            shutil.copymode(source_path(rel), dst)
+            files_map[rel] = sha256(dst)
+            written += 1
+        manifest["herdr"] = True
+        write_json(target_agents / MANIFEST_NAME, manifest)
+        refresh_git_exclude(target, target_agents, manifest)
+        print(f"herdr integration: on (wrote {written} file(s), {len(managed)} total)")
+        for rel in skipped:
+            print(f"  kept local   {rel} (edited since install; --force to replace)")
+        if not binary:
+            print("note: `herdr` CLI not found on PATH yet -- install from https://herdr.dev")
+        return 0
+
+    # args.action == "off"
+    removed, kept = 0, []
+    tracked = [rel for rel in list(files_map) if is_managed_herdr_file(rel)]
+    for rel in sorted(set(tracked) | set(managed)):
+        dst = target_agents / rel
+        if not dst.is_file():
+            files_map.pop(rel, None)
+            continue
+        recorded = files_map.get(rel)
+        if recorded is None and not args.force:
+            kept.append(rel)
+            continue
+        if recorded is not None and sha256(dst) != recorded and not args.force:
+            kept.append(rel)
+            continue
+        dst.unlink()
+        files_map.pop(rel, None)
+        removed += 1
+    manifest["herdr"] = False
+    prune_empty_dirs(target_agents)
+    write_json(target_agents / MANIFEST_NAME, manifest)
+    refresh_git_exclude(target, target_agents, manifest)
+    print(f"herdr integration: off (removed {removed} file(s))")
+    for rel in kept:
+        print(f"  kept local   {rel} (edited locally; --force to remove)")
+    return 0
+
+
+def sync_harness_to_worktree(source: Path, worktree: Path, manifest: dict, *, sync_mode: bool) -> int:
+    """Install or sync `source`'s harness configuration into `worktree`."""
     prefix = git_repo_prefix(source)
-    proc = subprocess.run(["git", "-C", str(source), "worktree", "add", args.path, *args.git_args])
-    if proc.returncode != 0:
-        return proc.returncode
-    worktree = Path(args.path)
-    if not worktree.is_absolute():
-        worktree = (Path.cwd() / worktree).resolve()
     target = worktree / prefix if prefix else worktree
+    if not target.is_dir():
+        die(f"worktree target {target} does not exist")
+
     checked_out = read_manifest(target / HARNESS_DIR)
-    if checked_out:
+    if checked_out and not sync_mode:
         # A committed install arrives with the checkout; only the per-worktree
         # mobilerun switch is missing.
         note = apply_mobilerun(target, target / HARNESS_DIR, checked_out)
         print(f"aha: {target / HARNESS_DIR} came with the checkout (committed install); {note}")
         return 0
+    if checked_out and sync_mode and PLATFORM == "claude":
+        same = (
+            checked_out.get("track") == manifest.get("track")
+            and checked_out.get("profile") == manifest.get("profile")
+            and bool(checked_out.get("herdr", False)) == bool(manifest.get("herdr", False))
+            and checked_out.get("commit") == manifest.get("commit")
+        )
+        if same:
+            note = apply_mobilerun(target, target / HARNESS_DIR, checked_out)
+            print(f"aha: {target / HARNESS_DIR} already matches source; {note}")
+            return 0
+
     optional = manifest.get("mcp_servers")
-    argv = ["init", str(target), "--platform", PLATFORM,
+    cmd = "update" if checked_out else "init"
+    argv = [cmd, str(target), "--platform", PLATFORM,
             "--track", manifest.get("track", DEFAULT_TRACK),
             "--profile", manifest.get("profile", "full"),
             "--verifier-mode", manifest.get("verifier_mode", DEFAULT_VERIFIER_MODE)]
@@ -1690,7 +1971,26 @@ def do_worktree(args) -> int:
         argv += ["--mcp", ",".join(mcp_short(n) for n in optional) or "none"]
     if manifest.get("subagent_model"):
         argv += ["--subagent-model", manifest["subagent_model"]]
+    argv.append("--herdr" if manifest.get("herdr") else "--no-herdr")
     return main(argv)
+
+
+def do_worktree(args) -> int:
+    """`add`: `git worktree add` + install harness. `sync`: sync harness into an existing worktree."""
+    source = Path(args.source).resolve()
+    manifest = read_manifest(source / HARNESS_DIR)
+    if not manifest:
+        die(f"no harness installed at {source} -- run this from a worktree that has one")
+    if args.action == "add":
+        proc = subprocess.run(["git", "-C", str(source), "worktree", "add", args.path, *args.git_args])
+        if proc.returncode != 0:
+            return proc.returncode
+    worktree = Path(args.path)
+    if not worktree.is_absolute():
+        worktree = (Path.cwd() / worktree).resolve()
+    if not worktree.is_dir():
+        die(f"worktree path {worktree} is not a directory")
+    return sync_harness_to_worktree(source, worktree, manifest, sync_mode=(args.action == "sync"))
 
 
 def do_list(args) -> int:
@@ -1721,14 +2021,14 @@ def do_list(args) -> int:
     print(f"  {ROOT_DOC:<10} delegation rule, spliced into the target's root file")
     print()
     print(f"profiles (track {args.track})")
-    print(f"  {'full':<10} everything above (default)")
+    print(f"  {'full':<10} everything above except optional integrations (default)")
     for name, spec in PROFILES[args.track].items():
         counts = ", ".join(f"{len(v)} {k}" for k, v in spec.items())
         print(f"  {name:<10} {counts}")
     print()
     print("verifier modes")
-    print("  minimal    lint checks & diff non-negotiables only (default, fastest, no assemble)")
-    print("  compact    Gradle assemble & unit tests (no device)")
+    print("  minimal    lint checks & diff non-negotiables only (fastest, no assemble)")
+    print("  compact    Gradle assemble & unit tests (default, no device)")
     print("  full       Gradle assemble, unit tests, and mobilerun app launch")
     print()
     print("mcp servers")
@@ -1737,6 +2037,13 @@ def do_list(args) -> int:
                 else "on when the figma agents ship" if name == MCP_ALIASES["figma"]
                 else "on by default")
         print(f"  {mcp_short(name):<10} {rule}")
+    print()
+    print("optional integrations")
+    herdr_items = ", ".join(
+        f"{k}/{n}" for k in ("rules", "skills") for n in sorted(HERDR_COMPONENTS[k])
+    )
+    print("  herdr      off by default -- enable with `--herdr` or `aha herdr on`")
+    print(f"             adds: {herdr_items}")
     print()
     print("tracks")
     for name in TRACKS:
@@ -1787,6 +2094,11 @@ def add_selection_flags(p: argparse.ArgumentParser) -> None:
                         "(default: figma when the figma agents ship). mobilerun is not "
                         "listed here: it is on exactly when the verifier mode is full")
     p.add_argument("--no-mcp", action="store_true", help="skip MCP config entirely")
+    p.add_argument("--herdr", dest="herdr", action="store_true", default=None,
+                   help="enable optional Herdr worktree & multi-CLI orchestration "
+                        "(rules/herdr, skills/herdr, skills/herdr-orchestrator)")
+    p.add_argument("--no-herdr", dest="herdr", action="store_false",
+                   help="disable optional Herdr integration (default on init)")
     p.add_argument("--no-agents-md", action="store_true",
                    help=f"skip {ROOT_DOC} (leaves the project root untouched)")
     p.add_argument("--no-git-exclude", action="store_true",
@@ -1850,8 +2162,8 @@ def main(argv: list[str]) -> int:
                     "(state/verifier_mode) and overrides the project default chosen at install\n"
                     "with --verifier-mode, so worktrees can verify differently.\n\n"
                     "Modes:\n"
-                    "  minimal  - lint checks & non-negotiables only (default, fastest)\n"
-                    "  compact  - Gradle assemble & unit tests (no device)\n"
+                    "  minimal  - lint checks & non-negotiables only (fastest)\n"
+                    "  compact  - Gradle assemble & unit tests (default, no device)\n"
                     "  full     - Gradle assemble, unit tests, and mobilerun app launch\n\n"
                     "Examples:\n"
                     "  aha verifier                          show this worktree's mode\n"
@@ -1871,22 +2183,42 @@ def main(argv: list[str]) -> int:
 
     p_wt = sub.add_parser(
         "worktree",
-        help="git worktree add, then install the same harness into it",
+        help="add a git worktree with this harness, or sync into an existing worktree",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Create a git worktree and install the harness this one has -- same\n"
-                    "platform, track, profile, verifier default and subagent model. A\n"
-                    "committed Claude install arrives with the checkout and is left alone.\n\n"
+        description="Create a git worktree (`add`) or sync an already-created worktree (`sync`,\n"
+                    "e.g. one created by `herdr worktree create`) with the same harness setup:\n"
+                    "platform, track, profile, verifier default, MCP, Herdr, and subagent model.\n\n"
                     "Examples:\n"
                     "  aha worktree add ../app-login -b feature/login\n"
-                    "  aha worktree add ../app-hotfix origin/release\n",
+                    "  aha worktree add ../app-hotfix origin/release\n"
+                    "  aha worktree sync ../app-login --from .\n",
     )
     p_wt.add_argument("--from", dest="source", default=".",
                       help="the installed project to copy the setup from (default: .)")
     add_platform_flag(p_wt)
-    p_wt.add_argument("action", choices=["add"])
-    p_wt.add_argument("path", help="where to create the worktree")
+    p_wt.add_argument("action", choices=["add", "sync"])
+    p_wt.add_argument("path", help="worktree directory path")
     p_wt.add_argument("git_args", nargs=argparse.REMAINDER,
-                      help="passed to `git worktree add` after the path (e.g. -b <branch>)")
+                      help="(`add` only) passed to `git worktree add` after the path (e.g. -b <branch>)")
+
+    p_herdr = sub.add_parser(
+        "herdr",
+        help="show, enable, or disable optional Herdr worktree & multi-CLI integration",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Toggle optional Herdr integration in an installed project.\n"
+                    "When enabled, ships rules/herdr.md, skills/herdr, and skills/herdr-orchestrator\n"
+                    "so agents running inside Herdr (`HERDR_ENV=1`) can orchestrate isolated worktrees,\n"
+                    "multi-CLI workers, and end-to-end Figma pipelines automatically.\n\n"
+                    "Examples:\n"
+                    "  aha herdr               show integration status and local herdr CLI\n"
+                    "  aha herdr on            enable Herdr integration\n"
+                    "  aha herdr off           disable and remove Herdr files\n",
+    )
+    p_herdr.add_argument("action", nargs="?", choices=["on", "off", "status"], default=None)
+    p_herdr.add_argument("--target", default=".", help="target directory (default: .)")
+    p_herdr.add_argument("--force", action="store_true",
+                         help="overwrite or remove locally edited Herdr files")
+    add_platform_flag(p_herdr)
 
     p_mcp = sub.add_parser(
         "mcp",
@@ -1911,10 +2243,11 @@ def main(argv: list[str]) -> int:
 
     args = parser.parse_args(argv)
 
-    global SUBAGENT_MODEL
+    global SUBAGENT_MODEL, HERDR_ENABLED
     if args.command == "init":
         select_platform(args.platform or DEFAULT_PLATFORM)
         SUBAGENT_MODEL = args.subagent_model or DEFAULT_SUBAGENT_MODEL
+        HERDR_ENABLED = bool(args.herdr)
         if args.track is None:
             args.track = DEFAULT_TRACK
         select_track(args.track)
@@ -1926,6 +2259,11 @@ def main(argv: list[str]) -> int:
         prev = read_manifest(Path(args.target).resolve() / HARNESS_DIR)
         select_track((prev or {}).get("track", DEFAULT_TRACK))
         return do_mcp(args)
+    if args.command == "herdr":
+        select_platform(detect_platform(Path(args.target).resolve(), args.platform))
+        prev = read_manifest(Path(args.target).resolve() / HARNESS_DIR)
+        select_track((prev or {}).get("track", DEFAULT_TRACK))
+        return do_herdr(args)
     if args.command == "worktree":
         select_platform(detect_platform(Path(args.source).resolve(), args.platform))
         return do_worktree(args)
@@ -1938,6 +2276,9 @@ def main(argv: list[str]) -> int:
         prev = read_manifest(target_agents)
         SUBAGENT_MODEL = (args.subagent_model or (prev or {}).get("subagent_model")
                           or DEFAULT_SUBAGENT_MODEL)
+        HERDR_ENABLED = (
+            args.herdr if args.herdr is not None else bool((prev or {}).get("herdr", False))
+        )
         # A flag-less update carries the previous track and profile forward --
         # silently switching a project's toolkit on `aha update` would swap its
         # always-on rules out from under it.
@@ -1958,6 +2299,7 @@ def main(argv: list[str]) -> int:
         global MCP_SERVERS, MOBILERUN_ON, VERIFIER_MODE
         VERIFIER_MODE = (prev or {}).get("verifier_mode", DEFAULT_VERIFIER_MODE)
         MCP_SERVERS = (prev or {}).get("mcp_servers")
+        HERDR_ENABLED = bool((prev or {}).get("herdr", False))
         MOBILERUN_ON = effective_verifier_mode(
             Path(args.target).resolve() / HARNESS_DIR, VERIFIER_MODE) == "full"
         return do_status(args)

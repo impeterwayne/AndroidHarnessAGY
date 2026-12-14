@@ -373,6 +373,7 @@ class TestClaudePlatform(unittest.TestCase):
         self.assertTrue((self.claude / "rules" / "xml.md").is_file())
         self.assertTrue((self.claude / "hooks" / "claude_adapter.py").is_file())
         self.assertFalse((self.claude / "hooks.json").exists())
+        self.assertFalse((self.claude / "plugins").exists())
         self.assertFalse((self.target / ".agents").exists())
         self.assertFalse((self.target / "AGENTS.md").exists())
 
@@ -544,13 +545,13 @@ class TestVerifierModesAndMobilerun(unittest.TestCase):
         p = self.target / (".claude" if platform == "claude" else ".agents") / "state" / name
         return p.read_text(encoding="utf-8").strip() if p.is_file() else None
 
-    def test_default_verifier_mode_is_minimal(self):
+    def test_default_verifier_mode_is_compact(self):
         res = run_aha("init", "--no-git-exclude", cwd=self.target)
         self.assertEqual(res.returncode, 0, res.stderr)
         manifest = self._manifest()
-        self.assertEqual(manifest.get("verifier_mode"), "minimal")
+        self.assertEqual(manifest.get("verifier_mode"), "compact")
         verifier_md = (self.target / ".agents" / "agents" / "verifier.md").read_text(encoding="utf-8")
-        self.assertIn("### Active Mode: minimal", verifier_md)
+        self.assertIn("### Active Mode: compact", verifier_md)
 
     def test_init_with_verifier_mode_flag(self):
         for mode in ("minimal", "compact", "full"):
@@ -572,22 +573,22 @@ class TestVerifierModesAndMobilerun(unittest.TestCase):
         res_init = run_aha("init", "--no-git-exclude", cwd=self.target)
         self.assertEqual(res_init.returncode, 0, res_init.stderr)
 
-        # Query active mode (default is minimal)
+        # Query active mode (default is compact)
         res_get = run_aha("verifier", cwd=self.target)
         self.assertEqual(res_get.returncode, 0, res_get.stderr)
-        self.assertIn("verifier mode: minimal", res_get.stdout)
+        self.assertIn("verifier mode: compact", res_get.stdout)
 
         # A worktree override: untracked state, installed files and manifest untouched.
         verifier_md = self.target / ".agents" / "agents" / "verifier.md"
         before = verifier_md.read_bytes()
-        res_set = run_aha("verifier", "compact", cwd=self.target)
+        res_set = run_aha("verifier", "minimal", cwd=self.target)
         self.assertEqual(res_set.returncode, 0, res_set.stderr)
-        self.assertIn("verifier mode set to: compact (this worktree)", res_set.stdout)
-        self.assertEqual(self._local("verifier_mode"), "compact")
+        self.assertIn("verifier mode set to: minimal (this worktree)", res_set.stdout)
+        self.assertEqual(self._local("verifier_mode"), "minimal")
         self.assertEqual(verifier_md.read_bytes(), before)
-        self.assertEqual(self._manifest().get("verifier_mode"), "minimal")
-        self.assertIn("verifier mode: compact (this worktree", run_aha("verifier", cwd=self.target).stdout)
-        self.assertIn("this worktree verifier mode compact", run_aha("status", cwd=self.target).stdout)
+        self.assertEqual(self._manifest().get("verifier_mode"), "compact")
+        self.assertIn("verifier mode: minimal (this worktree", run_aha("verifier", cwd=self.target).stdout)
+        self.assertIn("this worktree verifier mode minimal", run_aha("status", cwd=self.target).stdout)
 
         res_set2 = run_aha("verifier", "full", cwd=self.target)
         self.assertEqual(res_set2.returncode, 0, res_set2.stderr)
@@ -596,7 +597,7 @@ class TestVerifierModesAndMobilerun(unittest.TestCase):
         res_reset = run_aha("verifier", "--reset", cwd=self.target)
         self.assertEqual(res_reset.returncode, 0, res_reset.stderr)
         self.assertIsNone(self._local("verifier_mode"))
-        self.assertIn("verifier mode: minimal (project default", run_aha("verifier", cwd=self.target).stdout)
+        self.assertIn("verifier mode: compact (project default", run_aha("verifier", cwd=self.target).stdout)
 
         # Invalid mode is rejected
         res_invalid = run_aha("verifier", "bogus", cwd=self.target)
@@ -629,6 +630,12 @@ class TestVerifierModesAndMobilerun(unittest.TestCase):
     def _servers(self, platform="antigravity"):
         path = self.target / (".mcp.json" if platform == "claude" else ".agents/mcp_config.json")
         return json.loads(path.read_text(encoding="utf-8")).get("mcpServers", {})
+
+    def _plugins(self, platform="antigravity"):
+        root = self.target / (".claude" if platform == "claude" else ".agents") / "plugins"
+        if not root.is_dir():
+            return set()
+        return {p.name for p in root.iterdir() if p.is_dir()}
 
     def _claude_local(self):
         path = self.target / ".claude" / "settings.local.json"
@@ -782,6 +789,350 @@ class TestVerifierModesAndMobilerun(unittest.TestCase):
         self.assertNotIn("env", mcp["mcpServers"]["mobilerun"])
         self.assertNotIn("device_serial", self._manifest(platform="claude"))
         self.assertEqual(self._local("device", platform="claude"), "pixel-7")
+
+    def test_plugins_gated_by_verifier_mode_and_mcp(self):
+        # Default compact mode: no mobilerun plugin, figma plugin present in full profile
+        res = run_aha("init", "--no-git-exclude", cwd=self.target)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._plugins(), {"figma"})
+        self.assertFalse((self.target / ".agents" / "plugins" / "mobilerun").exists())
+
+        # Minimal mode: still no mobilerun plugin
+        res = run_aha("init", "--force", "--verifier-mode", "minimal", "--no-git-exclude", cwd=self.target)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._plugins(), {"figma"})
+
+        # Full verifier mode: installs mobilerun plugin files
+        res = run_aha("init", "--force", "--verifier-mode", "full", "--no-git-exclude", cwd=self.target)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._plugins(), {"figma", "mobilerun"})
+        self.assertTrue((self.target / ".agents" / "plugins" / "mobilerun" / "plugin.json").is_file())
+        self.assertTrue((self.target / ".agents" / "plugins" / "mobilerun" / "mcp_config.json").is_file())
+
+        # Profile without figma agents omits figma plugin; --mcp none omits all plugins
+        res = run_aha("init", "--force", "--profile", "android", "--no-git-exclude", cwd=self.target)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._plugins(), set())
+
+        res = run_aha("init", "--force", "--mcp", "none", "--verifier-mode", "full",
+                      "--no-git-exclude", cwd=self.target)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._plugins(), {"mobilerun"})
+
+        # --no-mcp omits plugins even in full mode, and verifier switching keeps them absent
+        with tempfile.TemporaryDirectory() as td_nomcp:
+            nomcp_target = Path(td_nomcp)
+            subprocess.run(["git", "init"], cwd=nomcp_target, capture_output=True, check=True)
+            res = run_aha("init", "--no-mcp", "--verifier-mode", "full",
+                          "--no-git-exclude", cwd=nomcp_target)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse((nomcp_target / ".agents" / "plugins").exists())
+            res = run_aha("verifier", "compact", cwd=nomcp_target)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            res = run_aha("verifier", "full", cwd=nomcp_target)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse((nomcp_target / ".agents" / "plugins").exists())
+
+    def test_verifier_and_mcp_commands_sync_plugins_and_git_exclude(self):
+        res = run_aha("init", cwd=self.target)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._plugins(), {"figma"})
+
+        def assert_clean_state():
+            st = run_aha("status", cwd=self.target)
+            self.assertEqual(st.returncode, 0, st.stderr)
+            self.assertIn("0 edited locally, 0 deleted", st.stdout)
+            self.assertNotIn("plugins/", st.stdout)
+            git_st = subprocess.run(
+                ["git", "status", "--porcelain", "-uall", "--", ".agents"],
+                cwd=self.target, capture_output=True, text=True, check=True,
+            ).stdout
+            self.assertEqual(git_st, "")
+
+        assert_clean_state()
+
+        # Switch to full -> adds mobilerun plugin and updates exclude + manifest
+        res = run_aha("verifier", "full", cwd=self.target)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._plugins(), {"figma", "mobilerun"})
+        assert_clean_state()
+
+        # Switch to compact -> removes mobilerun plugin
+        res = run_aha("verifier", "compact", cwd=self.target)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._plugins(), {"figma"})
+        assert_clean_state()
+
+        # Switch to full then minimal and --reset
+        self.assertEqual(run_aha("verifier", "full", cwd=self.target).returncode, 0)
+        self.assertEqual(self._plugins(), {"figma", "mobilerun"})
+        self.assertEqual(run_aha("verifier", "minimal", cwd=self.target).returncode, 0)
+        self.assertEqual(self._plugins(), {"figma"})
+        assert_clean_state()
+
+        self.assertEqual(run_aha("verifier", "full", cwd=self.target).returncode, 0)
+        self.assertEqual(run_aha("verifier", "--reset", cwd=self.target).returncode, 0)
+        self.assertEqual(self._plugins(), {"figma"})
+        assert_clean_state()
+
+        # Toggle figma MCP off and back on
+        res = run_aha("mcp", "off", "figma", cwd=self.target)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._plugins(), set())
+        assert_clean_state()
+
+        res = run_aha("mcp", "on", "figma", cwd=self.target)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._plugins(), {"figma"})
+        assert_clean_state()
+
+    def test_update_removes_legacy_disabled_plugins_without_prune(self):
+        # Antigravity: simulate an older install where mobilerun plugin was written in compact mode
+        res = run_aha("init", "--no-git-exclude", cwd=self.target)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        agents_dir = self.target / ".agents"
+        src_plugins = AHA_SCRIPT.parent / "assets" / "xml" / ".agents" / "plugins" / "mobilerun"
+        legacy_dir = agents_dir / "plugins" / "mobilerun"
+        legacy_dir.mkdir(parents=True, exist_ok=True)
+        manifest = self._manifest()
+        import hashlib
+        for fname in ("plugin.json", "mcp_config.json"):
+            data = (src_plugins / fname).read_bytes()
+            (legacy_dir / fname).write_bytes(data)
+            manifest["files"][f"plugins/mobilerun/{fname}"] = hashlib.sha256(data).hexdigest()
+        (agents_dir / ".aha.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+        res_update = run_aha("update", "--no-git-exclude", cwd=self.target)
+        self.assertEqual(res_update.returncode, 0, res_update.stderr)
+        self.assertFalse(legacy_dir.exists())
+        self.assertNotIn("orphaned", res_update.stdout)
+
+        # Worktree override to full keeps mobilerun plugin across update
+        self.assertEqual(run_aha("verifier", "full", cwd=self.target).returncode, 0)
+        self.assertEqual(self._plugins(), {"figma", "mobilerun"})
+        res_update2 = run_aha("update", "--no-git-exclude", cwd=self.target)
+        self.assertEqual(res_update2.returncode, 0, res_update2.stderr)
+        self.assertEqual(self._plugins(), {"figma", "mobilerun"})
+
+        # Claude: simulate a legacy .claude/plugins/ install; update cleans it up
+        res_c = run_aha("init", "--platform", "claude", cwd=self.target)
+        self.assertEqual(res_c.returncode, 0, res_c.stderr)
+        claude_dir = self.target / ".claude"
+        c_legacy = claude_dir / "plugins" / "mobilerun"
+        c_legacy.mkdir(parents=True, exist_ok=True)
+        c_manifest = self._manifest(platform="claude")
+        for fname in ("plugin.json", "mcp_config.json"):
+            data = (src_plugins / fname).read_bytes()
+            (c_legacy / fname).write_bytes(data)
+            c_manifest["files"][f"plugins/mobilerun/{fname}"] = hashlib.sha256(data).hexdigest()
+        (claude_dir / ".aha.json").write_text(json.dumps(c_manifest, indent=2) + "\n", encoding="utf-8")
+
+        res_c_up = run_aha("update", "--platform", "claude", cwd=self.target)
+        self.assertEqual(res_c_up.returncode, 0, res_c_up.stderr)
+        self.assertFalse((claude_dir / "plugins").exists())
+
+
+class TestComposeScreenshotAndHerdr(unittest.TestCase):
+    ASSETS = AHA_SCRIPT.parent / "assets"
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.target = Path(self.temp_dir.name)
+        subprocess.run(["git", "init"], cwd=self.target, capture_output=True, check=True)
+        subprocess.run(["git", "config", "user.name", "Tester"], cwd=self.target, check=True)
+        subprocess.run(["git", "config", "user.email", "tester@example.com"], cwd=self.target, check=True)
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def _manifest(self, platform="antigravity", root=None):
+        base = root or self.target
+        p = base / (".claude" if platform == "claude" else ".agents") / ".aha.json"
+        return json.loads(p.read_text(encoding="utf-8"))
+
+    def test_compose_screenshot_figma_skill_and_diff_self_test(self):
+        # Compose track ships compose-screenshot-figma in full, figma, and android profiles.
+        for profile in ("full", "figma", "android"):
+            res = run_aha("init", "--force", "--track", "compose", "--profile", profile,
+                          "--no-git-exclude", cwd=self.target)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            skill_dir = self.target / ".agents" / "skills" / "compose-screenshot-figma"
+            self.assertTrue((skill_dir / "SKILL.md").is_file(), profile)
+            self.assertTrue((skill_dir / "scripts" / "compare_figma_screenshot.py").is_file(), profile)
+            self.assertTrue((skill_dir / "references" / "agp-testsuites-dsl.md").is_file(), profile)
+
+        # XML track must not ship Compose-only screenshot skill.
+        with tempfile.TemporaryDirectory() as td_xml:
+            xml_target = Path(td_xml)
+            subprocess.run(["git", "init"], cwd=xml_target, capture_output=True, check=True)
+            res_xml = run_aha("init", "--track", "xml", "--no-git-exclude", cwd=xml_target)
+            self.assertEqual(res_xml.returncode, 0, res_xml.stderr)
+            self.assertFalse((xml_target / ".agents" / "skills" / "compose-screenshot-figma").exists())
+
+        # AGP test suites reference doc exists in both tracks (byte-identical checked in TestTracks).
+        for track in ("compose", "xml"):
+            ref = (self.ASSETS / track / ".agents" / "skills" / "testing-setup" / "references"
+                   / "android" / "studio" / "preview" / "compose-screenshot-testing-with-testsuites.md")
+            self.assertTrue(ref.is_file(), track)
+
+        # Bundled Python visual-diff helper self-test passes.
+        script = (self.ASSETS / "compose" / ".agents" / "skills" / "compose-screenshot-figma"
+                  / "scripts" / "compare_figma_screenshot.py")
+        st = subprocess.run([sys.executable, str(script), "--self-test"], capture_output=True, text=True)
+        self.assertEqual(st.returncode, 0, f"{st.stdout}\n{st.stderr}")
+
+    def test_herdr_is_optional_and_off_by_default(self):
+        for track in ("xml", "compose"):
+            res = run_aha("init", "--force", "--track", track, "--no-git-exclude", cwd=self.target)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(self._manifest()["herdr"])
+            self.assertFalse((self.target / ".agents" / "rules" / "herdr.md").exists())
+            self.assertFalse((self.target / ".agents" / "skills" / "herdr").exists())
+            self.assertFalse((self.target / ".agents" / "skills" / "herdr-orchestrator").exists())
+
+        res_c = run_aha("init", "--platform", "claude", "--track", "compose", cwd=self.target)
+        self.assertEqual(res_c.returncode, 0, res_c.stderr)
+        self.assertFalse(self._manifest("claude")["herdr"])
+        self.assertFalse((self.target / ".claude" / "rules" / "herdr.md").exists())
+        self.assertFalse((self.target / ".claude" / "skills" / "herdr").exists())
+        self.assertFalse((self.target / ".claude" / "skills" / "herdr-orchestrator").exists())
+
+    def test_herdr_flag_on_init_update_and_undo(self):
+        res = run_aha("init", "--track", "compose", "--profile", "figma", "--herdr", cwd=self.target)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(self._manifest()["herdr"])
+        self.assertIn("herdr        on", res.stdout)
+        self.assertTrue((self.target / ".agents" / "rules" / "herdr.md").is_file())
+        self.assertTrue((self.target / ".agents" / "skills" / "herdr" / "SKILL.md").is_file())
+        self.assertTrue((self.target / ".agents" / "skills" / "herdr-orchestrator" / "SKILL.md").is_file())
+        self.assertTrue(
+            (self.target / ".agents" / "skills" / "herdr-orchestrator" / "references" / "worker-prompts.md").is_file()
+        )
+
+        # Git status clean and aha status clean
+        git_st = subprocess.run(["git", "status", "--porcelain", "-uall", "--", ".agents"],
+                                cwd=self.target, capture_output=True, text=True, check=True).stdout
+        self.assertEqual(git_st, "")
+        st = run_aha("status", cwd=self.target)
+        self.assertEqual(st.returncode, 0, st.stderr)
+        self.assertIn("herdr        on", st.stdout)
+        self.assertIn("0 edited locally, 0 deleted", st.stdout)
+
+        # Flagless update preserves herdr=True
+        res_up = run_aha("update", cwd=self.target)
+        self.assertEqual(res_up.returncode, 0, res_up.stderr)
+        self.assertTrue(self._manifest()["herdr"])
+        self.assertTrue((self.target / ".agents" / "rules" / "herdr.md").is_file())
+
+        # `update --no-herdr` disables and removes managed Herdr files without --prune
+        res_off = run_aha("update", "--no-herdr", cwd=self.target)
+        self.assertEqual(res_off.returncode, 0, res_off.stderr)
+        self.assertFalse(self._manifest()["herdr"])
+        self.assertFalse((self.target / ".agents" / "rules" / "herdr.md").exists())
+        self.assertFalse((self.target / ".agents" / "skills" / "herdr").exists())
+        self.assertFalse((self.target / ".agents" / "skills" / "herdr-orchestrator").exists())
+        self.assertNotIn("orphaned", res_off.stdout)
+
+        # Re-enable then undo cleanly removes everything
+        self.assertEqual(run_aha("update", "--herdr", cwd=self.target).returncode, 0)
+        self.assertEqual(run_aha("undo", cwd=self.target).returncode, 0)
+        self.assertFalse((self.target / ".agents").exists())
+
+    def test_aha_herdr_command_toggles_cleanly_on_both_platforms(self):
+        # Antigravity
+        self.assertEqual(run_aha("init", "--track", "compose", cwd=self.target).returncode, 0)
+        st0 = run_aha("herdr", cwd=self.target)
+        self.assertEqual(st0.returncode, 0, st0.stderr)
+        self.assertIn("herdr integration: off", st0.stdout)
+
+        on = run_aha("herdr", "on", cwd=self.target)
+        self.assertEqual(on.returncode, 0, on.stderr)
+        self.assertIn("herdr integration: on", on.stdout)
+        self.assertTrue(self._manifest()["herdr"])
+        self.assertTrue((self.target / ".agents" / "rules" / "herdr.md").is_file())
+        self.assertTrue((self.target / ".agents" / "skills" / "herdr-orchestrator" / "SKILL.md").is_file())
+        self.assertEqual(
+            subprocess.run(["git", "status", "--porcelain", "-uall", "--", ".agents"],
+                           cwd=self.target, capture_output=True, text=True, check=True).stdout,
+            "",
+        )
+        self.assertIn("0 edited locally, 0 deleted", run_aha("status", cwd=self.target).stdout)
+
+        # Locally edited Herdr file is protected on `herdr off` unless --force is passed
+        rule = self.target / ".agents" / "rules" / "herdr.md"
+        rule.write_text("# custom local herdr rule\n", encoding="utf-8")
+        off_keep = run_aha("herdr", "off", cwd=self.target)
+        self.assertEqual(off_keep.returncode, 0, off_keep.stderr)
+        self.assertIn("kept local", off_keep.stdout)
+        self.assertTrue(rule.is_file())
+        self.assertFalse((self.target / ".agents" / "skills" / "herdr").exists())
+
+        off_force = run_aha("herdr", "off", "--force", cwd=self.target)
+        self.assertEqual(off_force.returncode, 0, off_force.stderr)
+        self.assertFalse(rule.exists())
+        self.assertIn("0 edited locally, 0 deleted", run_aha("status", cwd=self.target).stdout)
+
+        # Claude platform: rendered Herdr docs must speak Claude (no `.agents/`)
+        self.assertEqual(run_aha("init", "--platform", "claude", "--track", "compose", cwd=self.target).returncode, 0)
+        c_on = run_aha("herdr", "on", "--platform", "claude", cwd=self.target)
+        self.assertEqual(c_on.returncode, 0, c_on.stderr)
+        self.assertTrue(self._manifest("claude")["herdr"])
+        for rel in ("rules/herdr.md", "skills/herdr/SKILL.md",
+                    "skills/herdr-orchestrator/SKILL.md",
+                    "skills/herdr-orchestrator/references/worker-prompts.md",
+                    "skills/herdr-orchestrator/references/multi-cli-guide.md"):
+            text = (self.target / ".claude" / rel).read_text(encoding="utf-8")
+            self.assertNotIn(".agents/", text, rel)
+        c_off = run_aha("herdr", "off", "--platform", "claude", cwd=self.target)
+        self.assertEqual(c_off.returncode, 0, c_off.stderr)
+        self.assertFalse(self._manifest("claude")["herdr"])
+        self.assertFalse((self.target / ".claude" / "rules" / "herdr.md").exists())
+        self.assertFalse((self.target / ".claude" / "skills" / "herdr-orchestrator").exists())
+
+    def test_worktree_add_and_sync_carry_herdr_config(self):
+        # Need at least one commit before `git worktree add` works.
+        (self.target / "README.md").write_text("# app\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=self.target, check=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=self.target, capture_output=True, check=True)
+
+        res = run_aha("init", "--track", "compose", "--profile", "figma", "--herdr", cwd=self.target)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        with tempfile.TemporaryDirectory() as wt_parent:
+            wt_add = Path(wt_parent) / "wt-add"
+            res_add = run_aha("worktree", "add", str(wt_add), "-b", "feat/wt-add", cwd=self.target)
+            self.assertEqual(res_add.returncode, 0, f"{res_add.stdout}\n{res_add.stderr}")
+            m_add = self._manifest(root=wt_add)
+            self.assertEqual(m_add["track"], "compose")
+            self.assertEqual(m_add["profile"], "figma")
+            self.assertTrue(m_add["herdr"])
+            self.assertTrue((wt_add / ".agents" / "rules" / "herdr.md").is_file())
+            self.assertTrue((wt_add / ".agents" / "skills" / "compose-screenshot-figma" / "SKILL.md").is_file())
+
+            # Simulate `herdr worktree create` (plain `git worktree add`) + `aha worktree sync`
+            wt_sync = Path(wt_parent) / "wt-sync"
+            subprocess.run(["git", "worktree", "add", str(wt_sync), "-b", "feat/wt-sync"],
+                           cwd=self.target, capture_output=True, check=True)
+            self.assertFalse((wt_sync / ".agents").exists())
+
+            res_sync = run_aha("worktree", "sync", str(wt_sync), "--from", str(self.target), cwd=self.target)
+            self.assertEqual(res_sync.returncode, 0, f"{res_sync.stdout}\n{res_sync.stderr}")
+            m_sync = self._manifest(root=wt_sync)
+            self.assertEqual(m_sync["track"], "compose")
+            self.assertEqual(m_sync["profile"], "figma")
+            self.assertTrue(m_sync["herdr"])
+            self.assertTrue((wt_sync / ".agents" / "rules" / "herdr.md").is_file())
+            self.assertTrue((wt_sync / ".agents" / "skills" / "herdr-orchestrator" / "SKILL.md").is_file())
+
+            # Running sync again is idempotent (updates cleanly)
+            res_sync2 = run_aha("worktree", "sync", str(wt_sync), "--from", str(self.target), cwd=self.target)
+            self.assertEqual(res_sync2.returncode, 0, f"{res_sync2.stdout}\n{res_sync2.stderr}")
+
+            # Clean up git worktrees before TemporaryDirectory cleans up
+            subprocess.run(["git", "worktree", "remove", "--force", str(wt_add)],
+                           cwd=self.target, capture_output=True)
+            subprocess.run(["git", "worktree", "remove", "--force", str(wt_sync)],
+                           cwd=self.target, capture_output=True)
 
 
 if __name__ == "__main__":

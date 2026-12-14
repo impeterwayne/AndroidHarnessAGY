@@ -270,7 +270,8 @@ def preview_lines(text):
 def check(path, text):
     """Return a list of (rule, line, detail)."""
     p = path.replace("\\", "/")
-    if "/src/test/" in p or "/src/androidTest/" in p or "/build/" in p:
+    if ("/src/test/" in p or "/src/androidTest/" in p
+            or "/src/screenshotTest" in p or "/build/" in p):
         return []
     if p.endswith(".xml"):
         return check_xml(p, text)
@@ -429,6 +430,15 @@ private fun HomeScreenPreview() {
     ("tests exempt", "feature/home/src/test/HomeScreenTest.kt", '''
 // arrange
 val label = "whatever"
+''', set()),
+    ("screenshotTest exempt", "feature/home/src/screenshotTest/kotlin/com/app/HomeScreenshotTest.kt", '''
+private val sample = HomeUiState(title = "Sample")
+@PreviewTest
+@Preview(widthDp = 360, heightDp = 800, showBackground = true)
+@Composable
+fun HomeDefaultScreenshotTest() {
+    AppText(text = "Sample", color = Color(0xFF000517))
+}
 ''', set()),
     ("string containing slashes", "core/common/Paths.kt", '''
 val sep = "//"

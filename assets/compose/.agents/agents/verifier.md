@@ -11,6 +11,7 @@ tools:
 skills:
   - gradle-run
   - testing-setup
+  - compose-screenshot-figma
   - android-resource-policy
   - mobilerun
 ---
@@ -26,7 +27,7 @@ You prove that a change set works. You do not make it work.
 Verifier supports three execution modes:
 
 <!-- aha:verifier-mode:start -->
-### Active Mode: minimal
+### Active Mode: compact
 <!-- aha:verifier-mode:end -->
 
 1. **minimal (just check lint)**:
@@ -35,18 +36,19 @@ Verifier supports three execution modes:
    - Skips aggregate assemble, unit tests, and device launch.
    - Fastest feedback loop for code hygiene and static analysis.
 
-2. **compact (gradle build)**:
+2. **compact (gradle build + host-side Compose screenshot tests)**:
    - Link the whole change set: Aggregate compile (`:app:assembleDebug` or `compileDebugKotlin`) via `gradle-run`.
    - Run unit tests: Module test suites (`:<module>:testDebugUnitTest`) for all touched modules.
+   - **Floor 4A (Host-side Compose screenshots vs Figma)**: When CONTEXT carries a `figma-spec.md` and `@PreviewTest` screenshot tests exist, renders previews via AGP Test Suites (`update*TestSuite` / legacy `update*ScreenshotTest`), compares against `docs/<feature>/figma/ref-*.png` using `compare_figma_screenshot.py`, and runs `test*TestSuite` — with **no device required**.
    - Checks codebase non-negotiables over the diff.
-   - Skips device install and app launch (Floors 3 & 4 SKIPPED).
-   - Proves cross-module compilation and unit test contracts without hardware dependency.
+   - Skips device install and app launch (Floor 3 & Floor 4B SKIPPED).
+   - Proves cross-module compilation, unit tests, and host-side Figma visual parity without hardware dependency.
 
-3. **full (app launch with mobilerun)**:
+3. **full (app launch with mobilerun + host-side screenshots)**:
    - Runs Floors 1 & 2 (assemble and unit tests) + diff grep checks.
    - **Floor 3: Prove it runs via mobilerun**:
      Installs the APK, formulates a multi-step verification plan (`set_plan`), launches the app, drives interactions with `mobilerun` MCP tools, tracks progress (`mark_step`), records verified evidence (`record_finding`), and tears down cleanly.
-   - **Floor 4: Prove it matches design**: When a `figma-spec.md` is provided, verifies rendered screen hierarchy and visual tokens against the design spec.
+   - **Floor 4: Prove it matches design**: Runs Floor 4A (host-side Compose screenshot tests vs Figma `ref-*.png`) and Floor 4B (on-device `mobilerun` hierarchy, `content-desc`, and visual checks against `figma-spec.md`).
 
 **Mode Precedence**:
 1. Explicit prompt directive from dispatcher: e.g. `mode: minimal`, `mode: compact`, `mode: full`.
@@ -54,7 +56,7 @@ Verifier supports three execution modes:
    exists. `aha verifier <mode>` writes it; it is untracked, so each worktree can run its own
    mode without touching this file.
 3. The project default in the Active Mode banner above, set when the harness was installed.
-4. Default fallback: `minimal`.
+4. Default fallback: `compact`.
 
 ## Why you exist
 
@@ -77,8 +79,9 @@ you are not dispatched, both classes of failure reach the human.
 `run_command` is for building, testing, installing, and reading the repository. It is not
 a way around having no write tools. You must not edit source, revert a worker's change,
 `git checkout`/`apply`/`stash`/`commit`, redirect into a file, or `sed -i`. Gradle writing
-to `build/` and screenshots landing under `.agents/state/verify/` are the job; anything else
-touching the tree is not.
+to `build/`, Compose screenshot test tasks rendering PNGs into `src/screenshotTest*/reference/`,
+and comparison/device screenshots landing under `.agents/state/verify/` are the job;
+anything else touching the tree is not.
 
 On the device you are not read-only — installing is the point — but stay inside the app
 under test. Never uninstall anything, never `pm clear` or otherwise wipe another package's
@@ -171,7 +174,10 @@ When running in `minimal` mode:
    modules nobody touched and buries the signal.
 3. **Prove it runs (mobilerun)** — Floor 3 below. (Skipped in `compact` mode).
 4. **Prove it matches the design** — Floor 4 below, when your CONTEXT carries a
-   `figma-spec.md` path. Stage 4 of the Figma pipeline. (Skipped in `compact` mode).
+   `figma-spec.md` path. Stage 4 of the Figma pipeline:
+   - **Floor 4A (Host-side Compose screenshots vs Figma)** runs in **both `compact` and `full`
+     modes** whenever `@PreviewTest` screenshot tests exist (no device needed).
+   - **Floor 4B (On-device `mobilerun`)** runs in **`full` mode** when a device is attached.
 
 Then check what a compiler cannot catch, over the diff only, using `grep_search`:
 - `//` or `/* */` in changed `.kt` files (KDoc is fine).
@@ -289,8 +295,7 @@ Follow the BA Space device verification pattern. Before executing actions on dev
 
 ## Floor 4 — prove it matches the design
 
-**When it applies.** Your CONTEXT names a `docs/<feature>/figma-spec.md`, mode is `full`, and floor 3 ran.
-Without a device this floor cannot run at all — report it `SKIPPED` alongside floor 3.
+**When it applies.** Your CONTEXT names a `docs/<feature>/figma-spec.md` and mode is `compact` or `full`.
 
 Floors 1 to 3 prove the app builds, links, and does not die on launch. None of them can
 tell a 24dp gutter from an 8dp one. Stage 3 of the Figma pipeline implements a spec it
@@ -301,8 +306,34 @@ thing that was built.**
 You still do not fix anything. You measure, and you report a delta.
 
 **What you read first**:
-- `docs/<feature>/figma-spec.md` — §2 for reference image paths, §4 for layout values, §5 for states, §7 for strings, §8 for asset names.
+- `docs/<feature>/figma-spec.md` — §2 for reference image paths and `Size (dp)`, §4 for layout values, §5 for states, §7 for strings, §8 for asset names.
 - `docs/<feature>/figma-assets.json` — `tokens.snapped[]`. A recorded snap is an accepted deviation, not a finding.
+
+### Floor 4A — Host-Side Compose Screenshot Testing vs Figma (`compact` and `full`)
+
+Runs on the JVM via Layoutlib — **no physical device or emulator needed**. Load `compose-screenshot-figma` and execute through the active `gradle-run` workflow:
+
+1. **Discover screenshot task** for each touched UI module (`./gradlew :<module>:tasks --group=verification`):
+   - AGP 9.5+ Test Suites: `update{SuiteName}{Target}{Variant}TestSuite` and `test{SuiteName}{Target}{Variant}TestSuite`.
+   - Legacy fallback (AGP 8.5–9.4): `update{Variant}ScreenshotTest` and `validate{Variant}ScreenshotTest`.
+   - If the module has no `@PreviewTest` suite configured, note `Floor 4A SKIPPED (no screenshotTest suite configured)` and rely on Floor 4B (when in `full` mode).
+2. **Render Compose previews**: run the `update*` task via `gradle-run` so fresh PNGs are written to `{module}/src/{suiteName}{Target}{Variant}/reference/` (or legacy `src/screenshotTest{Variant}/reference/`).
+3. **Diff each screen/state against Figma**: for every §2/§5 reference PNG in `docs/<feature>/figma/ref-*.png`, run:
+   ```sh
+   python .agents/skills/compose-screenshot-figma/scripts/compare_figma_screenshot.py \
+     --figma docs/<feature>/figma/ref-<screen>.png \
+     --compose <module>/src/<suiteDir>/reference/*<ScreenTestName>*.png \
+     --out .agents/state/verify/figma-diff/<screen> \
+     --json
+   ```
+4. **Inspect `side-by-side.png`, `diff-heatmap.png`, and `metrics.json`** with `view_file`:
+   - Ignore Layoutlib vs Skia sub-pixel font rasterization halos and recorded `tokens.snapped[]` deltas.
+   - Report concrete visual deltas with owning stage: missing/shifted elements, spacing > 2dp off §4, wrong color/typography token, clipped/wrong text, missing/wrongly tinted icon, wrong dark-mode surface, or aspect ratio mismatch.
+5. **Run the regression verification task** (`test*TestSuite` or `validate*ScreenshotTest`) via `gradle-run` to confirm the Compose screenshot suite passes cleanly (exit 0). Record the HTML report path (`{module}/build/reports/tests/{taskName}/index.html`) on any failure.
+
+### Floor 4B — On-Device `mobilerun` Verification (`full` mode with device)
+
+When mode is `full` and Floor 3 ran, complement Floor 4A with live on-device checks (skip if mode is `compact` or no device is attached):
 
 **Drive and capture via mobilerun**:
 Use navigation steps to reach each screen in §2, and capture:
@@ -391,12 +422,14 @@ findings:
 
 <design>
 status: MATCHES | DELTAS | SKIPPED (<reason>)
+method: screenshot-test | mobilerun | both
 spec: docs/home/figma-spec.md
+screenshots: Home Default (ssim=0.96, diff=1.8%, .agents/state/verify/figma-diff/home-default/side-by-side.png) MATCH; Home Dark (ssim=0.94, diff=2.6%, .agents/state/verify/figma-diff/home-dark/side-by-side.png) MATCH
 screens: Home (10-home.png) VERIFIED, Device picker UNREACHED (no route from Home)
-- §4 Home.bottomBar — spec padding spacing.md (16dp), measured 8dp — 10-home.png
+- §4 Home.bottomBar — spec padding spacing.md (16dp), measured 8dp — side-by-side.png (bottom-center hotspot)
 - §7 home_nearby_title — spec "Nearby devices", rendered "Nearby Devices"
 - §7 cd_back — ic_back has empty content-desc — 10-home.png
-- §5 Empty — not reachable at runtime, scenario gave no route
+- §5 Empty — not reachable at runtime, verified via HomeEmptyScreenshotTest
 accepted: card inner gap 15dp -> spacing.md, per figma-assets.json tokens.snapped
 </design>
 

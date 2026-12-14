@@ -29,6 +29,7 @@ This skill handles translating Figma design specifications and assets into produ
 - Resource Management: `android-resource-policy`
 - Component API shape (modifier params, slots, content lambdas): `compose-component-design`
 - State ownership, hoisting, and effects: `compose-state-and-effects`
+- Screenshot testing against Figma: `compose-screenshot-figma`
 - Project Style Guide: `.agents/rules/lean.md` (YAGNI, reuse-first, NO comments, null-safety) and `.agents/rules/android.md` (AppTheme tokens, string resources, Orbit MVI)
 
 ---
@@ -58,9 +59,12 @@ late read is fine and a mismatch surfaces as a named gap rather than an unresolv
 Keep the MVI contract and the route yourself if you would rather not hand the whole screen
 over.
 
-4. **Device conformance** — dispatch `verifier` with the spec path, the reference images, and
-   the navigation path to each changed screen. It assembles, installs, drives to the screen,
-   and compares what renders against the design. A UI change that only compiles is unverified.
+4. **Visual & device conformance** — dispatch `verifier` with the spec path, the reference
+   images, the `@PreviewTest` target, and the navigation path to each changed screen.
+   Floor 4A renders Compose `@PreviewTest` screenshots on the JVM (AGP Test Suites) and
+   diffs them directly against `docs/<feature>/figma/ref-*.png` (works even without a
+   device). In `full` mode, Floor 4B also installs and drives the screen on device with
+   `mobilerun`. A UI change that only compiles is unverified.
 
 Skip stage 1 when the design was already analysed in this session, and stage 2 when the spec
 lists no new assets or tokens. Re-extracting assets that are on disk is pure cost.
@@ -175,10 +179,13 @@ fun FeatureRoute(
 }
 ```
 
-### Step 6: Create `@Preview` Functions — one per §5 row
-The variant matrix in spec §5 is the checklist. Every row marked `Preview required` needs a
-`@Preview` that renders it with realistic mock data, and a `UiState` shape that can express
-it. Do not stop at the default state because it is the one the design shows first.
+### Step 6: Create `@Preview` and `@PreviewTest` Functions — one per §5 row
+The variant matrix in spec §5 is the checklist. Every row marked `Preview required` needs:
+1. A `UiState` shape that can express it.
+2. A `@Preview` that renders it with realistic mock data matching §7 sample strings.
+3. A Figma-matched `@PreviewTest` in `{module}/src/screenshotTest/kotlin/...` with `@Preview(widthDp = W, heightDp = H, showBackground = true)` matching §2 `Size (dp)` (plus `uiMode = Configuration.UI_MODE_NIGHT_YES` for `Dark` rows), following `compose-screenshot-figma`.
+
+Do not stop at the default state because it is the one the design shows first.
 
 A row marked `not designed` takes the design system default — do not invent a bespoke
 treatment for a state the designer did not draw.
@@ -187,7 +194,7 @@ treatment for a state the designer did not draw.
 
 ## Pre-Delivery Checklist
 - [ ] Every `R.drawable` reference matched to an `exported[]` or `reused[]` manifest entry.
-- [ ] Every spec §5 row marked `Preview required` has a `@Preview` and a `UiState` that can express it.
+- [ ] Every spec §5 row marked `Preview required` has a `@Preview`, a `@PreviewTest` sized to §2 `Size (dp)` in `src/screenshotTest/`, and a `UiState` that can express it.
 - [ ] Shared components from spec §3 built once, at the inventory's path, not duplicated per screen.
 - [ ] ZERO Kotlin comments (`//`, `/* */`).
 - [ ] ZERO hardcoded display strings; use `stringResource(...)`.
@@ -196,4 +203,4 @@ treatment for a state the designer did not draw.
 - [ ] Every icon and image carries a `contentDescription` from the `cd_*` strings in spec §7.
 - [ ] Robust responsiveness against long text strings and dynamic font scaling.
 - [ ] Minimum touch target of 48dp x 48dp for all clickable elements.
-- [ ] Navigation path to each changed screen reported, so floor 4 can reach it.
+- [ ] Screenshot test file + Gradle suite target and navigation path to each changed screen reported for floor 4.
