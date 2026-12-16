@@ -1,7 +1,7 @@
 {
   "name": "android-harness-agy",
   "version": "1.0.0",
-  "description": "Production-ready agentic engineering harness for Android development with Google Antigravity IDE & CLI",
+  "description": "Android engineering harness for Google Antigravity, Claude Code, and OpenAI Codex",
   "main": "bin/aha.js",
   "bin": {
     "aha": "./bin/aha.js",
@@ -18,6 +18,8 @@
   },
   "keywords": [
     "antigravity",
+    "claude-code",
+    "codex",
     "android",
     "xml",
     "views",

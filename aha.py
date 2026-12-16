@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-aha -- inject the Antigravity Android agent harness into any project.
+aha -- install the Android agent harness for Antigravity, Claude Code or Codex.
 
 There are two payloads, one per UI toolkit, and they are independent trees:
 
@@ -29,6 +29,9 @@ through `hooks/claude_adapter.py`, MCP servers merged into `.mcp.json`. Nothing 
 git-excluded -- a Claude install is meant to be committed. Subagents are pinned to
 `--subagent-model` (default sonnet); orchestrator and oracle stay on opus.
 
+`--platform codex` installs project skills in `.agents/skills/`, roles and rules
+under `.codex/`, native hooks and MCP settings, and guidance in `AGENTS.md`.
+
     python aha.py init      [target]  copy the selected track into [target] (default: .)
     python aha.py update    [target]  re-copy, keeping locally edited files
     python aha.py status    [target]  what is installed, and what drifted
@@ -49,6 +52,7 @@ git-excluded -- a Claude install is meant to be committed. Subagents are pinned 
     aha init --track compose          Jetpack Compose
     aha init --track compose --herdr  Jetpack Compose + optional Herdr orchestration
     aha init --platform claude        Claude Code instead of Antigravity
+    aha init --platform codex         Codex
 
 Stdlib only. Run `python aha.py <command> --help` for flags.
 """
@@ -100,13 +104,14 @@ LEGACY_EXCLUDE_BLOCK_END = "# <!-- oma:exclude:end -->"
 
 # Where the harness lands in the target, and which root doc carries the delegation
 # rule. Rebound by select_platform() alongside ROOT_DOC / ROOT_DOC_KEY above.
-PLATFORMS = ("antigravity", "claude")
+PLATFORMS = ("antigravity", "claude", "codex")
 DEFAULT_PLATFORM = "antigravity"
 PLATFORM = DEFAULT_PLATFORM
 HARNESS_DIR = ".agents"
 PLATFORM_LAYOUT = {
     "antigravity": (".agents", "AGENTS.md"),
     "claude": (".claude", "CLAUDE.md"),
+    "codex": (".codex", "AGENTS.md"),
 }
 
 VERIFIER_MODES = ("minimal", "compact", "full")
@@ -352,13 +357,20 @@ def select_track(track: str) -> None:
 
 
 def select_platform(platform: str) -> None:
-    """Point the installer at one agent host: Antigravity or Claude Code."""
-    global PLATFORM, HARNESS_DIR, ROOT_DOC, ROOT_DOC_KEY
+    """Point the installer at one agent host."""
+    global PLATFORM, HARNESS_DIR, ROOT_DOC, ROOT_DOC_KEY, BLOCK_START, BLOCK_END
     if platform not in PLATFORMS:
         die(f"unknown platform {platform!r} (have: {', '.join(PLATFORMS)})")
     PLATFORM = platform
     HARNESS_DIR, ROOT_DOC = PLATFORM_LAYOUT[platform]
     ROOT_DOC_KEY = "../" + ROOT_DOC
+    marker = "codex" if platform == "codex" else "orchestrate"
+    BLOCK_START = f"<!-- aha:{marker}:start -->"
+    BLOCK_END = f"<!-- aha:{marker}:end -->"
+
+
+def default_subagent_model() -> str | None:
+    return None if PLATFORM == "codex" else DEFAULT_SUBAGENT_MODEL
 
 
 def detect_platform(target: Path, given: str | None) -> str:
@@ -368,7 +380,7 @@ def detect_platform(target: Path, given: str | None) -> str:
     installed = [p for p, (d, _) in PLATFORM_LAYOUT.items()
                  if (target / d / MANIFEST_NAME).is_file() or (target / d / LEGACY_MANIFEST_NAME).is_file()]
     if len(installed) > 1:
-        die(f"both {' and '.join(installed)} harnesses are installed -- pass --platform")
+        die(f"multiple harnesses installed ({', '.join(installed)}) -- pass --platform")
     return installed[0] if installed else DEFAULT_PLATFORM
 
 
@@ -421,7 +433,77 @@ def sha256(path: Path) -> str:
 # rendering: the bytes a file installs as on the selected platform
 # --------------------------------------------------------------------------
 
+CODEX_ADAPTER = "hooks/codex_adapter.py"
+CODEX_TOOLS = {
+    "view_file": "cat", "read_file": "cat", "grep_search": "rg", "list_dir": "ls",
+    "write_to_file": "apply_patch", "write_file": "apply_patch", "edit_file": "apply_patch",
+    "replace_file_content": "apply_patch", "multi_replace_file_content": "apply_patch",
+    "run_command": "exec_command", "invoke_subagent": "spawn_agent",
+    "manage_subagents": "wait_agent",
+}
+CODEX_TOOL_RE = re.compile(r"\b(" + "|".join(CODEX_TOOLS) + r")\b")
+
+
+def installed_path(harness: Path, rel: str) -> Path:
+    # Keep manifest keys relative to the payload. Codex discovers project skills
+    # in .agents/skills even though the rest of its files live in .codex/.
+    if PLATFORM == "codex" and rel.startswith("skills/"):
+        return harness.parent / ".agents" / rel
+    return harness / rel
+
+
+def codex_text(text: str, prose: bool) -> str:
+    text = AGENTS_PATH_RE.sub(".codex", text).replace(".codex/skills/", ".agents/skills/")
+    text = text.replace("AGY_CONVERSATION_ID", "CODEX_THREAD_ID")
+    if not prose:
+        return text
+    text = re.sub(r"(\.codex/agents/[\w-]+)\.md\b", r"\1.toml", text)
+    text = re.sub(r"invoke_subagent\(Subagents=\[.*?\]\)",
+                  'spawn_agent(agent_type="explore", message="...")', text, flags=re.S)
+    text = re.sub(r"`Subagents` is an array — N independent questions.*?sequence\.",
+                  "Spawn a separate agent for each independent question.", text)
+    text = re.sub(r"in (?:\*\*)?one(?:\*\*)? `?invoke_subagent`? call"
+                  r"(?: — `Subagents` is an array| \(`Subagents` is an array\))?",
+                  "in parallel", text)
+    text = text.replace("one call,\n   since `Subagents` is an array", "one spawn per task")
+    text = text.replace("`Subagents` array", "parallel group")
+    text = text.replace("This is not a stylistic preference — you have no write tools and no shell.",
+                        "Reserve the shell for inspection.")
+    text = text.replace("You have no shell, so a quoted exit code is the one claim you cannot check.",
+                        "Leave aggregate builds to the verifier.")
+    text = text.replace("**beside Antigravity**", "**with Codex**")
+    text = text.replace("aha worktree sync ", "aha worktree --platform codex sync ")
+    text = re.sub(r"Dispatch with `invoke_subagent`.*?spawns are one call\.",
+                  "Use `spawn_agent` once per task with the named agent role.", text, flags=re.S)
+    return CODEX_TOOL_RE.sub(lambda m: CODEX_TOOLS[m[1]], text)
+
+
+def codex_agent(text: str) -> str:
+    """Convert the track's single-line agent metadata to standalone Codex TOML."""
+    _, header, body = text.replace("\r\n", "\n").split("---", 2)
+    fields = dict(re.findall(r"^(name|description): (.+)$", header, re.M))
+    if fields["description"].startswith('"'):
+        fields["description"] = json.loads(fields["description"])
+    if SUBAGENT_MODEL:
+        fields["model"] = SUBAGENT_MODEL
+    skills = header.partition("\nskills:")[2]
+    names = re.findall(r"^  - ([\w-]+)$", skills, re.M)
+    instructions = codex_text(body.strip(), prose=True)
+    if names:
+        instructions = "Load these skills when installed: " + ", ".join(names) + ".\n\n" + instructions
+    metadata = "".join(f"{key} = {json.dumps(value, ensure_ascii=False)}\n" for key, value in fields.items())
+    # Keep Markdown readable in the installed role, including literal backslashes.
+    literal = (f"'''\n{instructions}\n'''" if "'''" not in instructions
+               else json.dumps(instructions, ensure_ascii=False))
+    return metadata + f"developer_instructions = {literal}\n"
+
+
 def source_path(rel: str) -> Path:
+    if PLATFORM == "codex":
+        if rel == CODEX_ADAPTER:
+            return ASSETS_ROOT / "codex" / rel
+        if rel.startswith("agents/") and rel.endswith(".toml"):
+            rel = rel[:-5] + ".md"
     if PLATFORM == "claude" and (CLAUDE_OVERLAY / rel).is_file():
         return CLAUDE_OVERLAY / rel
     return SOURCE_AGENTS / rel
@@ -479,7 +561,7 @@ def claude_agent(text: str, name: str) -> str:
 def render(rel: str) -> bytes:
     src = source_path(rel)
     data = src.read_bytes()
-    if rel == "agents/verifier.md":
+    if rel in ("agents/verifier.md", "agents/verifier.toml"):
         try:
             text = data.decode("utf-8")
             text = update_verifier_mode_in_text(text, VERIFIER_MODE)
@@ -490,12 +572,18 @@ def render(rel: str) -> bytes:
         wanted = wanted_mcp(MOBILERUN_ON)
         servers = {n: spec for n, spec in source_mcp_servers().items() if n in wanted}
         data = (json.dumps({"mcpServers": servers}, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    if PLATFORM != "claude" or src.suffix not in TEXT_SUFFIXES:
+    if PLATFORM == "antigravity" or src.suffix not in TEXT_SUFFIXES:
         return data
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         return data
+    if PLATFORM == "codex":
+        if rel.startswith("agents/"):
+            text = codex_agent(text)
+        else:
+            text = codex_text(text, prose=src.suffix == ".md" or rel == "hooks/intent_gate.py")
+        return text.encode("utf-8")
     parts = rel.split("/")
     if parts[0] == "agents" and len(parts) == 2 and rel.endswith(".md"):
         text = claude_agent(text, parts[1][:-3])
@@ -592,7 +680,7 @@ def plan_files(selection: dict, include_hooks: bool, include_mcp: bool) -> list[
             if rel == "mcp_config.json" and not include_mcp:
                 continue
             if rel.startswith("plugins/"):
-                if PLATFORM == "claude" or not include_mcp:
+                if PLATFORM != "antigravity" or not include_mcp:
                     continue
                 parts = rel.split("/")
                 server = plugin_mcp_server(parts[1]) if len(parts) >= 3 else None
@@ -600,11 +688,17 @@ def plan_files(selection: dict, include_hooks: bool, include_mcp: bool) -> list[
                     continue
             if not selected(rel, selection):
                 continue
-            if PLATFORM == "claude" and rel in MERGEABLE:
-                continue  # wired into settings.json / .mcp.json, not copied
+            if PLATFORM != "antigravity" and rel in MERGEABLE:
+                continue  # wired into host-specific configuration
+            if PLATFORM == "codex" and rel.startswith("agents/") and rel.endswith(".md"):
+                rel = rel[:-3] + ".toml"
+            if PLATFORM == "codex" and rel in ("hooks/probe.py", "hooks/write_guard.py"):
+                continue  # Antigravity transcript formats and role detection
             files.append(rel)
     if PLATFORM == "claude" and include_hooks:
         files.append(CLAUDE_ADAPTER)
+    if PLATFORM == "codex" and include_hooks:
+        files.append(CODEX_ADAPTER)
     return sorted(files)
 
 
@@ -635,7 +729,7 @@ def splice_block(existing: str, block: str) -> str:
     start = existing.find(BLOCK_START)
     end = existing.find(BLOCK_END)
     end_tag_len = len(BLOCK_END)
-    if start == -1 or end <= start:
+    if PLATFORM != "codex" and (start == -1 or end <= start):
         start = existing.find(LEGACY_BLOCK_START)
         end = existing.find(LEGACY_BLOCK_END)
         end_tag_len = len(LEGACY_BLOCK_END)
@@ -652,7 +746,7 @@ def extract_block(text: str) -> str:
     start = text.find(BLOCK_START)
     end = text.find(BLOCK_END)
     end_tag_len = len(BLOCK_END)
-    if start == -1 or end <= start:
+    if PLATFORM != "codex" and (start == -1 or end <= start):
         start = text.find(LEGACY_BLOCK_START)
         end = text.find(LEGACY_BLOCK_END)
         end_tag_len = len(LEGACY_BLOCK_END)
@@ -662,7 +756,8 @@ def extract_block(text: str) -> str:
 
 
 def source_block() -> str:
-    # Both platforms splice the one delegation rule; Claude's copy is rendered from it.
+    if PLATFORM == "codex":
+        return (ASSETS_ROOT / "codex" / ROOT_DOC).read_text(encoding="utf-8").strip()
     src = SOURCE_ROOT / PLATFORM_LAYOUT[DEFAULT_PLATFORM][1]
     if not src.is_file():
         return ""
@@ -708,7 +803,7 @@ def strip_block(existing: str) -> str:
     start = existing.find(BLOCK_START)
     end = existing.find(BLOCK_END)
     end_tag_len = len(BLOCK_END)
-    if start == -1 or end <= start:
+    if PLATFORM != "codex" and (start == -1 or end <= start):
         start = existing.find(LEGACY_BLOCK_START)
         end = existing.find(LEGACY_BLOCK_END)
         end_tag_len = len(LEGACY_BLOCK_END)
@@ -949,7 +1044,7 @@ def sync_agy_mcp_config(target_agents: Path, manifest: dict, mobilerun: bool) ->
 
 def refresh_git_exclude(target: Path, target_agents: Path, manifest: dict) -> None:
     """Keep .git/info/exclude's aha block in sync when one is already present."""
-    if PLATFORM == "claude":
+    if PLATFORM != "antigravity":
         return
     exclude_path = git_exclude_file(target)
     if not exclude_path or not exclude_path.is_file():
@@ -1119,9 +1214,13 @@ def apply_mobilerun(target: Path, target_agents: Path, manifest: dict) -> str:
     """Point mobilerun at this worktree's verifier mode: on for `full`, off otherwise."""
     global MCP_SERVERS
     MCP_SERVERS = manifest.get("mcp_servers")
-    on =effective_verifier_mode(target_agents, manifest.get("verifier_mode", DEFAULT_VERIFIER_MODE)) == "full"
+    on = effective_verifier_mode(target_agents, manifest.get("verifier_mode", DEFAULT_VERIFIER_MODE)) == "full"
     if PLATFORM == "claude":
         return set_claude_mobilerun(target, target_agents, on)
+    if PLATFORM == "codex":
+        if manifest.get("no_mcp"):
+            return "MCP disabled"
+        return sync_codex_mcp(target_agents, wanted_mcp(on))
     return sync_agy_mcp(target, target_agents, manifest, on)
 
 
@@ -1178,16 +1277,23 @@ def claude_hooks() -> dict:
     return out
 
 
-def strip_claude_hooks(settings: dict) -> dict:
+def strip_adapter_hooks(settings: dict, adapter: str) -> dict:
     """Settings with every adapter-routed hook removed, and emptied containers dropped."""
     hooks = settings.get("hooks")
     if not isinstance(hooks, dict):
         return dict(settings)
     kept_events = {}
     for event, entries in hooks.items():
+        if not isinstance(entries, list):
+            kept_events[event] = entries
+            continue
         kept = []
-        for entry in entries if isinstance(entries, list) else []:
-            inner = [h for h in entry.get("hooks", []) if CLAUDE_ADAPTER not in str(h.get("command", ""))]
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+                kept.append(entry)
+                continue
+            inner = [h for h in entry["hooks"]
+                     if not isinstance(h, dict) or adapter not in str(h.get("command", ""))]
             if inner:
                 kept.append({**entry, "hooks": inner})
         if kept:
@@ -1213,23 +1319,98 @@ def write_json(path: Path, data: dict) -> None:
         fh.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
 
-def wire_claude_settings(target_agents: Path, include_hooks: bool, dry_run: bool) -> str:
-    """Replace our hooks in .claude/settings.json, leaving the project's own intact."""
-    path = target_agents / CLAUDE_SETTINGS
+def wire_hooks(harness: Path, include_hooks: bool, dry_run: bool) -> str:
+    """Merge adapter hooks without claiming the project's own hook definitions."""
+    codex = PLATFORM == "codex"
+    path = harness / ("hooks.json" if codex else CLAUDE_SETTINGS)
     current = load_json(path)
-    if current is None:
-        return f"skipped {CLAUDE_SETTINGS} (not valid JSON -- fix it and re-run `update`)"
-    settings = strip_claude_hooks(current)
+    if (current is None or not isinstance(current.get("hooks", {}), dict)
+            or any(not isinstance(entries, list) for entries in current.get("hooks", {}).values())):
+        return f"skipped {path.name} (invalid hook settings -- fix and re-run `update`)"
+    settings = strip_adapter_hooks(current, CODEX_ADAPTER if codex else CLAUDE_ADAPTER)
     if include_hooks:
         hooks = settings.setdefault("hooks", {})
-        for event, entries in claude_hooks().items():
+        for event, entries in (codex_hooks() if codex else claude_hooks()).items():
             hooks.setdefault(event, []).extend(entries)
     if settings == current:
-        return f"{CLAUDE_SETTINGS} hooks already current"
+        return f"{path.name} hooks already current"
     if not dry_run:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        write_json(path, settings)
-    return f"wired hooks into {CLAUDE_SETTINGS}"
+        if settings:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_json(path, settings)
+        else:
+            path.unlink()
+    return f"{'would update' if dry_run else 'updated'} hooks in {path.name}"
+
+
+# --------------------------------------------------------------------------
+# Codex project configuration
+# --------------------------------------------------------------------------
+
+def codex_hooks() -> dict:
+    # Hooks are resolved from the session cwd. Locate the adapter from nested
+    # module directories too, without embedding one worktree's absolute path.
+    script = f".codex/{CODEX_ADAPTER}"
+    lookup = ("from pathlib import Path; import runpy, sys; "
+              f"p = next(p/'{script}' for p in (Path.cwd(), *Path.cwd().parents) "
+              f"if (p/'{script}').is_file()); sys.path.insert(0, str(p.parent)); "
+              "runpy.run_path(str(p), run_name='__main__')")
+    command = f'python3 -B -c "{lookup}" || python -B -c "{lookup}"'
+
+    def group(timeout):
+        return {"hooks": [{"type": "command", "command": command, "timeout": timeout}]}
+
+    return {
+        "PreToolUse": [{"matcher": "^(apply_patch|Bash|mcp__mobilerun__.*)$", **group(30)}],
+        "UserPromptSubmit": [group(10)],
+        "Stop": [group(20)],
+    }
+
+
+def sync_codex_mcp(harness: Path, wanted: list[str], dry_run: bool = False) -> str:
+    """Replace only marked MCP tables. Parse for conflicts, preserve user TOML verbatim."""
+    path = harness / "config.toml"
+    start, end = "# aha:mcp:start", "# aha:mcp:end"
+    before = path.read_bytes().decode("utf-8") if path.is_file() else ""
+    if not wanted and start not in before:
+        return "config.toml unchanged"
+    try:
+        import tomllib
+    except ImportError:
+        die("Codex MCP configuration needs Python 3.11 or newer (tomllib)")
+    block = re.compile(rf"(?:\A|\n){start}\r?\n.*?^{end}(?:\r?\n|$)", re.M | re.S)
+    rest, count = block.subn("", before)
+    if count > 1 or start in rest or end in rest:
+        die(f"unexpected aha MCP markers in {path}, leaving it untouched")
+    try:
+        existing = tomllib.loads(rest).get("mcp_servers", {})
+        if not isinstance(existing, dict):
+            die(f"expected a table for mcp_servers in {path}")
+        servers = source_mcp_servers()
+        tables = []
+        for name in wanted:
+            if name in existing:
+                continue
+            spec = servers[name]
+            tables.append(f"[mcp_servers.{name}]\ncommand = {json.dumps(spec['command'])}\n"
+                          f"args = {json.dumps(spec['args'])}\n")
+        after = rest
+        if tables:
+            if after:
+                after += "\n"
+            after += start + "\n" + "\n".join(tables) + end + "\n"
+        tomllib.loads(after)
+    except ValueError as exc:
+        die(f"cannot merge MCP servers into {path}, leaving it untouched ({exc})")
+    if before == after:
+        return "config.toml unchanged"
+    if not dry_run:
+        if after:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(after.encode("utf-8"))
+        else:
+            path.unlink()
+    return "would update config.toml" if dry_run else "updated config.toml"
 
 
 def merge_claude_mcp(target: Path, previously_added: list[str], wanted: list[str],
@@ -1257,7 +1438,7 @@ def unmerge_claude(target: Path, target_agents: Path, mcp_added: list[str], dry_
     path = target_agents / CLAUDE_SETTINGS
     current = load_json(path)
     if current:
-        stripped = strip_claude_hooks(current)
+        stripped = strip_adapter_hooks(current, CLAUDE_ADAPTER)
         if stripped != current:
             notes.append(f"removed harness hooks from {path}")
             if not dry_run:
@@ -1309,16 +1490,52 @@ def write_manifest(target_agents: Path, files: dict[str, str], args,
         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+def sibling_manifest(target: Path) -> dict:
+    other = {"codex": ".agents", "antigravity": ".codex"}.get(PLATFORM)
+    return (read_manifest(target / other) or {}) if other else {}
+
+
+def sibling_skills(target: Path) -> dict[str, str]:
+    """Skills are the only payload files shared by Antigravity and Codex."""
+    return {rel: digest for rel, digest in sibling_manifest(target).get("files", {}).items()
+            if rel.startswith("skills/")}
+
+
+def release_file(harness: Path, rel: str, shared: dict[str, str]) -> None:
+    """Keep a shared skill and restore its Codex rendering when Antigravity leaves."""
+    path = installed_path(harness, rel)
+    if rel in shared:
+        if PLATFORM == "antigravity" and path.suffix in TEXT_SUFFIXES:
+            current = path.read_text(encoding="utf-8")
+            rendered = codex_text(current, prose=path.suffix == ".md")
+            if rendered != current:
+                path.write_bytes(rendered.encode("utf-8"))
+        return
+    path.unlink()
+    if PLATFORM == "codex" and rel.startswith("skills/"):
+        # Only prune ancestors of files we removed, never unrelated skill folders.
+        for parent in path.parents:
+            if parent == harness.parent:
+                break
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+
+
 def classify(target_agents: Path, manifest: dict | None) -> dict[str, list[str]]:
     """Split installed files into unchanged / modified-locally / deleted."""
     result = {"unchanged": [], "modified": [], "deleted": []}
     if not manifest:
         return result
+    shared = sibling_skills(target_agents.parent) if PLATFORM == "codex" else {}
     for rel, digest in sorted(manifest.get("files", {}).items()):
-        path = target_agents / rel
+        path = installed_path(target_agents, rel)
         if not path.is_file():
             result["deleted"].append(rel)
-        elif sha256(path) == digest:
+        elif rel == ROOT_DOC_KEY and extract_block(path.read_text(encoding="utf-8")) == source_block():
+            result["unchanged"].append(rel)
+        elif sha256(path) == shared.get(rel, digest):
             result["unchanged"].append(rel)
         else:
             result["modified"].append(rel)
@@ -1355,9 +1572,9 @@ def do_install(args, updating: bool) -> int:
         die("the harness repo keeps no .agents/ of its own -- edit assets/ instead")
 
     manifest = read_manifest(target_agents)
-    # A project's .claude/ usually predates us (settings.local.json), so for Claude
-    # only an existing install blocks init; clashing files are kept, below.
-    existing = bool(manifest) if PLATFORM == "claude" else target_agents.exists()
+    # User-owned .claude/ and .codex/ directories commonly predate installation.
+    shared = sibling_skills(target)
+    existing = bool(manifest) if PLATFORM != "antigravity" or shared else target_agents.exists()
 
     if existing and not updating and not args.force:
         die(f"{target_agents} already exists -- use `update`, or `init --force`")
@@ -1383,20 +1600,37 @@ def do_install(args, updating: bool) -> int:
     if not files:
         die("selection is empty -- nothing to install")
 
+    settings_notes = []
+    if PLATFORM == "codex":
+        settings_notes.append(sync_codex_mcp(target_agents, wanted_mcp(MOBILERUN_ON), args.dry_run))
+
     written, skipped, merged, theirs, unchanged_n = [], [], [], [], 0
     digests: dict[str, str] = {}
 
     for rel in files:
         src = SOURCE_AGENTS / rel
-        dst = target_agents / rel
+        dst = installed_path(target_agents, rel)
         data = render(rel)
         want = hashlib.sha256(data).hexdigest()
+        if rel in shared and dst.is_file():
+            # Antigravity owns overlapping skills while both hosts are present.
+            # Keep the standalone Codex digest for when that host is removed.
+            if PLATFORM == "codex":
+                digests[rel] = want
+                unchanged_n += 1
+                continue
+            if rel not in (manifest or {}).get("files", {}) and sha256(dst) != shared[rel] and not args.force:
+                theirs.append(rel)
+                continue
         if rel in protected:
             skipped.append(rel)
             digests[rel] = manifest["files"][rel] if manifest else want
             continue
-        if (PLATFORM == "claude" and manifest is None and not args.force
-                and dst.is_file() and sha256(dst) != want):
+        if (not args.force and dst.is_file() and (
+                (PLATFORM == "claude" and manifest is None and sha256(dst) != want)
+                or (PLATFORM == "codex" and rel not in (manifest or {}).get("files", {}))
+                or (PLATFORM == "antigravity" and shared and rel not in shared and not manifest
+                    and rel not in MERGEABLE))):
             theirs.append(rel)  # the project's own file, never recorded as ours
             continue
 
@@ -1438,31 +1672,38 @@ def do_install(args, updating: bool) -> int:
     if manifest:
         shipped = set(files) | {ROOT_DOC_KEY}
         for rel in manifest.get("files", {}):
-            if rel not in shipped and (target_agents / rel).is_file() and rel not in state["modified"]:
-                if is_managed_plugin_file(rel) or (not HERDR_ENABLED and is_managed_herdr_file(rel)):
+            if rel not in shipped and installed_path(target_agents, rel).is_file() and rel not in state["modified"]:
+                if (is_managed_plugin_file(rel) or (not HERDR_ENABLED and is_managed_herdr_file(rel))
+                        or (PLATFORM == "codex" and manifest.get("track") != args.track
+                            and not source_path(rel).is_file())
+                        or (PLATFORM == "codex" and args.no_hooks and rel.startswith("hooks/"))):
                     if not args.dry_run:
-                        (target_agents / rel).unlink()
+                        release_file(target_agents, rel, shared)
                     removed_managed = True
                     continue
                 stale.append(rel)
                 if not args.dry_run and args.prune:
-                    (target_agents / rel).unlink()
+                    release_file(target_agents, rel, shared)
 
     if ((stale and args.prune) or removed_managed) and not args.dry_run:
         prune_empty_dirs(target_agents)
 
-    claude_notes, extra = [], {"mcp_servers": MCP_SERVERS, "herdr": HERDR_ENABLED}
+    extra = {"mcp_servers": MCP_SERVERS, "herdr": HERDR_ENABLED}
+    if PLATFORM in ("claude", "codex"):
+        settings_notes.append(wire_hooks(target_agents, not args.no_hooks, args.dry_run))
+        extra["subagent_model"] = SUBAGENT_MODEL
+    if PLATFORM == "codex":
+        extra.update(no_hooks=args.no_hooks, no_mcp=args.no_mcp)
     if PLATFORM == "claude":
-        claude_notes.append(wire_claude_settings(target_agents, not args.no_hooks, args.dry_run))
         mcp_added = (manifest or {}).get("mcp_added", [])
         if not args.no_mcp:
             # .mcp.json is committed, so it always defines mobilerun; each worktree's
             # settings.local.json switches it on or off.
             note, mcp_added = merge_claude_mcp(target, mcp_added, wanted_mcp(True), args.dry_run)
-            claude_notes.append(note)
+            settings_notes.append(note)
             if not args.dry_run and MOBILERUN in mcp_added:
-                claude_notes.append(set_claude_mobilerun(target, target_agents, MOBILERUN_ON))
-        extra.update(subagent_model=SUBAGENT_MODEL, mcp_added=mcp_added)
+                settings_notes.append(set_claude_mobilerun(target, target_agents, MOBILERUN_ON))
+        extra["mcp_added"] = mcp_added
 
     if not args.dry_run:
         target_agents.mkdir(parents=True, exist_ok=True)
@@ -1475,8 +1716,8 @@ def do_install(args, updating: bool) -> int:
 
     exclude_status = None
     exclude_n = 0
-    # A Claude install is committed with the project, so it is never git-excluded.
-    if not args.no_git_exclude and PLATFORM != "claude":
+    # Only Antigravity manages a Git exclude block.
+    if not args.no_git_exclude and PLATFORM == "antigravity":
         exclude_path = git_exclude_file(target)
         if exclude_path:
             prefix = git_repo_prefix(target)
@@ -1528,7 +1769,7 @@ def do_install(args, updating: bool) -> int:
             print(f"  git exclude  {exclude_status} .git/info/exclude ({exclude_n} entries)")
     for rel in merged:
         print(f"  merged       {rel} (your entries kept, harness entries added)")
-    for note in claude_notes:
+    for note in settings_notes:
         print(f"  settings     {note}")
     for rel in theirs:
         print(f"  kept yours   {rel} (already in the project; --force to replace)")
@@ -1542,6 +1783,10 @@ def do_install(args, updating: bool) -> int:
         print(f"load always; subagents run on {SUBAGENT_MODEL}, orchestrator and oracle on opus")
         print("(`claude --agent orchestrator` plans on opus). Hooks need `python3` or `python` on PATH.")
         print("Commit .claude/, CLAUDE.md and .mcp.json to share the harness with your team.")
+    elif not existing and not args.dry_run and PLATFORM == "codex":
+        print("\nNext: open the project in Codex and review project trust.")
+        if not args.no_hooks:
+            print("Review and trust the Android hooks in /hooks to enable the gates.")
     elif not existing and not args.dry_run:
         print("\nNext: open the project in Antigravity. `AGENTS.md` and `.agents/rules/*.md`")
         print("load always; skills load on demand; hooks run with CWD = .agents/ and need")
@@ -1573,7 +1818,9 @@ def do_status(args) -> int:
         value = read_local_state(target_agents, name)
         if value:
             print(f"  this worktree {label} {value}")
-    if "mcp_servers" in manifest or PLATFORM != "claude" or manifest.get("mcp_added"):
+    if manifest.get("no_mcp"):
+        print("  mcp          disabled")
+    elif "mcp_servers" in manifest or PLATFORM != "claude" or manifest.get("mcp_added"):
         print(f"  mcp          {mcp_summary(manifest.get('mcp_servers'), MOBILERUN_ON)}")
     print(f"  herdr        {'on' if manifest.get('herdr') else 'off'}")
 
@@ -1599,11 +1846,12 @@ def do_status(args) -> int:
             print(f"  {ROOT_DOC:<12} block differs from source -- run `update`")
         else:
             print(f"  {ROOT_DOC:<12} block current")
-    if PLATFORM == "claude":
-        settings = load_json(target_agents / CLAUDE_SETTINGS) or {}
-        wired = strip_claude_hooks(settings) != settings
-        print(f"  {CLAUDE_SETTINGS:<12} "
-              + ("harness hooks wired" if wired else "no harness hooks -- run `update`"))
+    if PLATFORM in ("claude", "codex"):
+        config, adapter = (("hooks.json", CODEX_ADAPTER) if PLATFORM == "codex"
+                           else (CLAUDE_SETTINGS, CLAUDE_ADAPTER))
+        settings = load_json(target_agents / config) or {}
+        wired = strip_adapter_hooks(settings, adapter) != settings
+        print(f"  {config:<12} " + ("harness hooks wired" if wired else "no harness hooks"))
 
     print(f"  {len(state['unchanged'])} unchanged, {len(state['modified'])} edited locally,"
           f" {len(state['deleted'])} deleted, {len(outdated)} stale vs source")
@@ -1636,28 +1884,34 @@ def do_remove(args) -> int:
 
     root_dst = target / ROOT_DOC
     root_action = None
-    if root_dst.is_file():
+    if root_dst.is_file() and (PLATFORM != "codex" or ROOT_DOC_KEY in (manifest or {}).get("files", {})):
         before = root_dst.read_text(encoding="utf-8")
-        if BLOCK_START in before or LEGACY_BLOCK_START in before:
+        if extract_block(before):
             rest = strip_block(before)
             root_action = "delete" if not rest else "unsplice"
 
-    # The exclude block belongs to the Antigravity install; a Claude one never wrote it.
-    exclude_path = git_exclude_file(target) if PLATFORM != "claude" else None
+    # The exclude block belongs to the Antigravity install.
+    exclude_path = git_exclude_file(target) if PLATFORM == "antigravity" else None
     exclude_action = None
     if exclude_path and exclude_path.is_file():
         ex_content = exclude_path.read_text(encoding="utf-8")
         if EXCLUDE_BLOCK_START in ex_content or LEGACY_EXCLUDE_BLOCK_START in ex_content:
             exclude_action = "strip"
 
+    shared = sibling_skills(target)
+    payload_to_release = {}
     files_to_delete: list[Path] = []
     if manifest:
         for rel in manifest.get("files", {}):
             if rel == ROOT_DOC_KEY or rel.startswith(".."):
                 continue
-            p = target_agents / rel
+            p = installed_path(target_agents, rel)
             if p.is_file():
-                files_to_delete.append(p)
+                if rel in shared and rel in state["modified"]:
+                    continue
+                payload_to_release[p] = rel
+                if rel not in shared:
+                    files_to_delete.append(p)
     for m in (MANIFEST_NAME, LEGACY_MANIFEST_NAME):
         p = target_agents / m
         if p.is_file() and p not in files_to_delete:
@@ -1667,13 +1921,16 @@ def do_remove(args) -> int:
         if (local / name).is_file():
             files_to_delete.append(local / name)
 
-    claude_notes = []
+    settings_notes = []
+    if PLATFORM == "codex" and manifest:
+        settings_notes.append(sync_codex_mcp(target_agents, [], args.dry_run))
+        settings_notes.append(wire_hooks(target_agents, False, args.dry_run))
     if PLATFORM == "claude":
-        claude_notes = unmerge_claude(target, target_agents, (manifest or {}).get("mcp_added", []),
+        settings_notes = unmerge_claude(target, target_agents, (manifest or {}).get("mcp_added", []),
                                       args.dry_run)
         note = unset_claude_mobilerun(target_agents, args.dry_run)
         if note:
-            claude_notes.append(note)
+            settings_notes.append(note)
 
     all_agent_files = {p.resolve() for p in target_agents.rglob("*") if p.is_file()}
     delete_set = {p.resolve() for p in files_to_delete}
@@ -1686,7 +1943,7 @@ def do_remove(args) -> int:
             print(f"aha: would delete {len(files_to_delete)} file(s) and remove {target_agents}")
         if exclude_action == "strip":
             print(f"aha: would remove exclude block from {exclude_path}")
-        for note in claude_notes:
+        for note in settings_notes:
             print(f"aha: would have {note}")
         if root_action == "delete":
             print(f"aha: would delete {root_dst} (only our block is in it)")
@@ -1694,9 +1951,12 @@ def do_remove(args) -> int:
             print(f"aha: would remove our block from {root_dst}, keeping your content")
         return 0
 
-    for path in files_to_delete:
+    for path in set(files_to_delete) | set(payload_to_release):
         try:
-            path.unlink()
+            if path in payload_to_release:
+                release_file(target_agents, payload_to_release[path], shared)
+            else:
+                path.unlink()
         except OSError:
             pass
 
@@ -1725,14 +1985,14 @@ def do_remove(args) -> int:
             with exclude_path.open("w", encoding="utf-8", newline="\n") as fh:
                 fh.write(stripped)
             print(f"aha: removed exclude block from {exclude_path}")
-    for note in claude_notes:
+    for note in settings_notes:
         print(f"aha: {note}")
 
     if root_action == "delete":
         root_dst.unlink()
         print(f"aha: removed {root_dst}")
     elif root_action == "unsplice":
-        kept = strip_block(root_dst.read_text(encoding="utf-8")) + "\n"
+        kept = strip_block(root_dst.read_text(encoding="utf-8")).rstrip("\n") + "\n"
         with root_dst.open("w", encoding="utf-8", newline="\n") as fh:
             fh.write(kept)
         print(f"aha: removed our block from {root_dst}, kept your content")
@@ -1745,8 +2005,7 @@ def do_verifier(args) -> int:
     Both are per-worktree, untracked settings: the verifier reads its mode from
     state/verifier_mode before the project default in verifier.md, and the device
     lease prefers state/device when it is free. mobilerun follows the mode -- on
-    for `full`, off otherwise -- through per-worktree config only, so a committed
-    install stays clean in every worktree.
+    for `full`, off otherwise. For Codex this also edits .codex/config.toml.
     """
     target = Path(args.target).resolve()
     target_agents = target / HARNESS_DIR
@@ -1780,7 +2039,8 @@ def do_verifier(args) -> int:
     print(f"verifier mode: {local or default} ({source}; target: {target})")
     device = read_local_state(target_agents, LOCAL_DEVICE)
     print(f"preferred device: {device or 'none -- any free device'}")
-    print(f"mcp: {mcp_summary(manifest.get('mcp_servers'), (local or default) == 'full')}")
+    summary = mcp_summary(manifest.get("mcp_servers"), (local or default) == "full")
+    print("mcp: " + ("disabled" if manifest.get("no_mcp") else summary))
     return 0
 
 
@@ -1796,6 +2056,9 @@ def do_mcp(args) -> int:
     enabled = optional_mcp_servers() if enabled is None else enabled
 
     if args.action is None:
+        if manifest.get("no_mcp"):
+            print("Harness MCP configuration disabled (--no-mcp).")
+            return 0
         for name in source_mcp_servers():
             if name == MOBILERUN:
                 print(f"  {'mobilerun':<10} {'on ' if mode == 'full' else 'off'}  "
@@ -1816,6 +2079,9 @@ def do_mcp(args) -> int:
     if PLATFORM == "claude":
         note, manifest["mcp_added"] = merge_claude_mcp(
             target, manifest.get("mcp_added", []), wanted_mcp(True), dry_run=False)
+    elif PLATFORM == "codex":
+        manifest["no_mcp"] = False
+        note = sync_codex_mcp(target_agents, wanted_mcp(mode == "full"))
     else:
         note = sync_agy_mcp(target, target_agents, manifest, mode == "full")
     write_json(target_agents / MANIFEST_NAME, manifest)
@@ -1857,18 +2123,19 @@ def do_herdr(args) -> int:
         die(f"no harness found at {target} -- run 'aha init' first")
 
     global SUBAGENT_MODEL, VERIFIER_MODE, MCP_SERVERS, MOBILERUN_ON
-    SUBAGENT_MODEL = manifest.get("subagent_model") or DEFAULT_SUBAGENT_MODEL
+    SUBAGENT_MODEL = manifest.get("subagent_model") or default_subagent_model()
     VERIFIER_MODE = manifest.get("verifier_mode", DEFAULT_VERIFIER_MODE)
     MCP_SERVERS = manifest.get("mcp_servers")
     MOBILERUN_ON = effective_verifier_mode(target_agents, VERIFIER_MODE) == "full"
 
     managed = herdr_source_files()
+    shared = sibling_skills(target)
     files_map = manifest.setdefault("files", {})
     enabled = bool(manifest.get("herdr", False))
     binary, version = probe_herdr_cli()
 
     if args.action in (None, "status"):
-        installed = [rel for rel in managed if (target_agents / rel).is_file()]
+        installed = [rel for rel in managed if installed_path(target_agents, rel).is_file()]
         print(f"herdr integration: {'on' if enabled else 'off'}  (target: {target})")
         print(f"herdr files:       {len(installed)}/{len(managed)} installed")
         if binary:
@@ -1882,9 +2149,15 @@ def do_herdr(args) -> int:
     if args.action == "on":
         written, skipped = 0, []
         for rel in managed:
-            dst = target_agents / rel
+            dst = installed_path(target_agents, rel)
             data = render(rel)
             want = hashlib.sha256(data).hexdigest()
+            if PLATFORM == "codex" and dst.is_file() and rel in shared:
+                files_map[rel] = want
+                continue
+            if PLATFORM == "codex" and dst.is_file() and rel not in files_map and not args.force:
+                skipped.append(rel)
+                continue
             if (rel in files_map and dst.is_file()
                     and sha256(dst) != files_map[rel] and not args.force):
                 skipped.append(rel)
@@ -1911,7 +2184,7 @@ def do_herdr(args) -> int:
     removed, kept = 0, []
     tracked = [rel for rel in list(files_map) if is_managed_herdr_file(rel)]
     for rel in sorted(set(tracked) | set(managed)):
-        dst = target_agents / rel
+        dst = installed_path(target_agents, rel)
         if not dst.is_file():
             files_map.pop(rel, None)
             continue
@@ -1922,7 +2195,7 @@ def do_herdr(args) -> int:
         if recorded is not None and sha256(dst) != recorded and not args.force:
             kept.append(rel)
             continue
-        dst.unlink()
+        release_file(target_agents, rel, shared)
         files_map.pop(rel, None)
         removed += 1
     manifest["herdr"] = False
@@ -1969,6 +2242,9 @@ def sync_harness_to_worktree(source: Path, worktree: Path, manifest: dict, *, sy
             "--verifier-mode", manifest.get("verifier_mode", DEFAULT_VERIFIER_MODE)]
     if optional is not None:
         argv += ["--mcp", ",".join(mcp_short(n) for n in optional) or "none"]
+    for flag in ("no_hooks", "no_mcp"):
+        if manifest.get(flag):
+            argv.append("--" + flag.replace("_", "-"))
     if manifest.get("subagent_model"):
         argv += ["--subagent-model", manifest["subagent_model"]]
     argv.append("--herdr" if manifest.get("herdr") else "--no-herdr")
@@ -2069,8 +2345,8 @@ def add_platform_flag(p: argparse.ArgumentParser) -> None:
 def add_selection_flags(p: argparse.ArgumentParser) -> None:
     add_platform_flag(p)
     p.add_argument("--subagent-model", default=None,
-                   help=f"Claude only: model for subagents (default: {DEFAULT_SUBAGENT_MODEL}; "
-                        + ", ".join(CLAUDE_AGENT_MODELS) + " stay on opus)")
+                   help=f"Codex: model for agents (default: inherit). Claude: {DEFAULT_SUBAGENT_MODEL} by default; "
+                        + ", ".join(CLAUDE_AGENT_MODELS) + " stay on opus")
     p.add_argument("--verifier-mode", "--verifier", dest="verifier_mode", choices=VERIFIER_MODES, default=None,
                    help=f"verification mode: minimal (lint only), compact (gradle build), "
                         f"full (app launch with mobilerun) (default: {DEFAULT_VERIFIER_MODE})")
@@ -2088,7 +2364,9 @@ def add_selection_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-skills", action="store_true")
     p.add_argument("--no-agents", action="store_true")
     p.add_argument("--no-rules", action="store_true")
-    p.add_argument("--no-hooks", action="store_true", help="skip hooks.json and hooks/")
+    p.add_argument("--no-hooks", action="store_true", default=None, help="skip hook installation")
+    p.add_argument("--hooks", dest="no_hooks", action="store_false", default=None,
+                   help="enable hooks after a Codex installation with --no-hooks")
     p.add_argument("--mcp", default=None,
                    help="optional MCP servers to enable, comma-separated: figma, or none "
                         "(default: figma when the figma agents ship). mobilerun is not "
@@ -2102,7 +2380,7 @@ def add_selection_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-agents-md", action="store_true",
                    help=f"skip {ROOT_DOC} (leaves the project root untouched)")
     p.add_argument("--no-git-exclude", action="store_true",
-                   help="skip updating .git/info/exclude (never written for claude)")
+                   help="skip updating .git/info/exclude (Antigravity only)")
     p.add_argument("-n", "--dry-run", action="store_true", help="print the plan only")
 
 
@@ -2120,7 +2398,7 @@ def main(argv: list[str]) -> int:
     p_init.add_argument("target", nargs="?", default=".",
                         help="target directory (default: .)")
     p_init.add_argument("--force", action="store_true",
-                        help="proceed even if .agents/ already exists")
+                        help="reinstall and replace conflicting harness files")
     p_init.add_argument("--prune", action="store_true", help=argparse.SUPPRESS)
     p_init.add_argument("--overwrite-local", action="store_true", help=argparse.SUPPRESS)
     add_selection_flags(p_init)
@@ -2246,10 +2524,11 @@ def main(argv: list[str]) -> int:
     global SUBAGENT_MODEL, HERDR_ENABLED
     if args.command == "init":
         select_platform(args.platform or DEFAULT_PLATFORM)
-        SUBAGENT_MODEL = args.subagent_model or DEFAULT_SUBAGENT_MODEL
+        args.no_hooks = bool(args.no_hooks)
+        SUBAGENT_MODEL = args.subagent_model or default_subagent_model()
         HERDR_ENABLED = bool(args.herdr)
         if args.track is None:
-            args.track = DEFAULT_TRACK
+            args.track = sibling_manifest(Path(args.target).resolve()).get("track", DEFAULT_TRACK)
         select_track(args.track)
         return do_install(args, updating=False)
     if args.command in ("update", "status", "remove", "undo", "undo-init", "verifier"):
@@ -2274,8 +2553,13 @@ def main(argv: list[str]) -> int:
     if args.command == "update":
         target_agents = Path(args.target).resolve() / HARNESS_DIR
         prev = read_manifest(target_agents)
+        if PLATFORM == "codex" and prev:
+            if args.no_hooks is None:
+                args.no_hooks = prev.get("no_hooks", False)
+            if args.mcp is None:
+                args.no_mcp |= prev.get("no_mcp", False)
         SUBAGENT_MODEL = (args.subagent_model or (prev or {}).get("subagent_model")
-                          or DEFAULT_SUBAGENT_MODEL)
+                          or default_subagent_model())
         HERDR_ENABLED = (
             args.herdr if args.herdr is not None else bool((prev or {}).get("herdr", False))
         )
@@ -2295,7 +2579,7 @@ def main(argv: list[str]) -> int:
     if args.command == "status":
         prev = read_manifest(Path(args.target).resolve() / HARNESS_DIR)
         select_track((prev or {}).get("track", DEFAULT_TRACK))
-        SUBAGENT_MODEL = (prev or {}).get("subagent_model") or DEFAULT_SUBAGENT_MODEL
+        SUBAGENT_MODEL = (prev or {}).get("subagent_model") or default_subagent_model()
         global MCP_SERVERS, MOBILERUN_ON, VERIFIER_MODE
         VERIFIER_MODE = (prev or {}).get("verifier_mode", DEFAULT_VERIFIER_MODE)
         MCP_SERVERS = (prev or {}).get("mcp_servers")

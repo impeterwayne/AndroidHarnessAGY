@@ -1,8 +1,8 @@
 # AndroidHarnessAGY (`aha`)
 
-> **Production-ready agentic engineering harness for Android development with Google Antigravity IDE & CLI (`agy`).**
+> **An Android engineering harness for Google Antigravity, Claude Code, and OpenAI Codex.**
 
-AndroidHarnessAGY equips Antigravity with senior Android engineering guardrails, architectural rules, deterministic safety hooks, and specialized subagents. Everything is injected cleanly into `.agents/` with zero git pollution.
+AndroidHarnessAGY installs project rules, skills, hooks, and specialized agents for your coding assistant. Antigravity is the default platform.
 
 It provides two independent UI tracks (never merged):
 - **`xml`** (**default**): Views & XML layouts, ViewBinding, [ShapeView](https://github.com/impeterwayne/ShapeView), Glide (`GlideImageView`), Epoxy controllers, and `rules/xml.md`.
@@ -50,9 +50,13 @@ aha init --profile figma
 
 # Initialize for Claude Code instead of Antigravity
 aha init --platform claude
+
+# Initialize for Codex with Views/XML or Jetpack Compose
+aha init --platform codex
+aha init --platform codex --track compose
 ```
 
-### What `aha init` does
+### Antigravity (`aha init`)
 1. **Injects `.agents/`**: Deploys rules, skills, agent personas, deterministic hooks, and MCP configs into your project.
 2. **Slices Delegation Rule into `AGENTS.md`**: Adds marker-delimited instructions at your project root, keeping existing notes intact.
 3. **Local Git Exclusion**: Excludes installed files in `.git/info/exclude` so `git status` stays clean without altering your project's `.gitignore`.
@@ -66,7 +70,17 @@ The same track, installed for Claude Code:
 - **Models**: subagents are pinned to `sonnet` (`--subagent-model` to change it). `orchestrator` and `oracle` stay on `opus`. Run `claude --agent orchestrator` to plan on Opus in the main session.
 - **No git exclusion**: nothing is written to `.git/info/exclude`. Commit `.claude/`, `CLAUDE.md` and `.mcp.json` so your team shares the harness.
 
-Both platforms can be installed side by side. `update`, `status` and `undo` act on whichever one is installed; if both are, pass `--platform`.
+### Codex (`--platform codex`)
+
+Run `aha init --platform codex` in your project root, then open the project in Codex. Review the project before trusting it. Use [`/hooks` in the Codex CLI](https://developers.openai.com/codex/hooks/) to review and trust the installed hooks. AHA leaves your global Codex settings and trust decisions alone.
+
+- **Project instructions and skills** — AHA adds a marked section to `AGENTS.md` directing Codex to read `.codex/rules/*.md`. Skills live in `.agents/skills/`. Try `$code-review` or `$ultrawork`.
+- **Agents** — Each selected role becomes a standalone `.codex/agents/<name>.toml`. Agents inherit Codex model settings by default. Use `--subagent-model <model>` to pin them.
+- **Hooks** — AHA merges its commands into `.codex/hooks.json`. They check lines added through `apply_patch`, route ADB and mobilerun calls to the leased device, activate ultrawork, and check the goal ledger on stop. Delegation is instruction-based in Codex. The hooks do not enforce root versus worker identity or lint shell-based file writes.
+- **MCP** — AHA uses Python 3.11+ to merge a marked block into `.codex/config.toml`. Existing server definitions take precedence. `aha mcp on figma` and `aha verifier full` update this file, so review its diff before committing. Restart Codex after changes. Use `--no-mcp` or `--no-hooks` to skip those integrations.
+- **Git** — Codex installs leave `.git/info/exclude` alone. Worktree state lives under `.codex/state/`. To share the setup, commit the project instructions, skills, and Codex files.
+
+Platforms can coexist. When several are installed, specify one with commands like `aha status --platform codex`, `aha update --platform codex`, and `aha undo --platform codex`. Antigravity and Codex share `.agents/skills/`. Installing one alongside the other defaults to the existing UI track. Keep both on the same track in a shared checkout. Antigravity manages overlapping skills until it is removed.
 
 ---
 
@@ -86,7 +100,7 @@ Both platforms can be installed side by side. `update`, `status` and `undo` act 
 | `aha worktree add <path> [git args]` | Runs `git worktree add`, then installs the same harness (platform, track, profile, verifier default, Herdr setting) into the new worktree. |
 | `aha worktree sync <path> [--from .]` | Installs or syncs the same harness into an already-created worktree (such as one created by `herdr worktree create`). |
 
-Flags: `--platform {antigravity,claude}`, `--subagent-model <model>`, `--track {xml,compose}`, `--profile <name>`, `--skills <names>`, `--agents <names>`, `--rules <names>`, `--herdr` / `--no-herdr`, `--no-hooks`, `--no-mcp`, `--dry-run`.
+Flags: `--platform {antigravity,claude,codex}`, `--subagent-model <model>`, `--track {xml,compose}`, `--profile <name>`, `--skills <names>`, `--agents <names>`, `--rules <names>`, `--herdr` / `--no-herdr`, `--hooks` / `--no-hooks`, `--no-mcp`, `--dry-run`.
 
 ---
 
@@ -123,7 +137,7 @@ The root conversation session plans and delegates; it never directly edits sourc
   - Enforces `strings.xml`: **never hardcode user-facing strings on Android**.
   - Enforces `@color/*` tokens (no raw hex).
   - On XML track, rejects redundant `<shape>`/`<selector>` XML drawables in favor of ShapeView `app:shape_*` attributes.
-- **`write_guard.py` (`PreToolUse`)**: Blocks source file edits from the root session to enforce delegation.
+- **`write_guard.py` (`PreToolUse`, Antigravity and Claude Code)**: Blocks source file edits from the root session to enforce delegation.
 - **`device_gate.py` (`PreToolUse`)**: Pins every `adb` command and every `mobilerun` call to the device this worktree leased (see [Parallel Worktrees](#6-parallel-worktrees--devices)), and blocks Gradle `install*`/`connected*` tasks.
 - **`stop_verifier.py` (`Stop`)**: Holds goal loops open until verification passes.
 
@@ -131,10 +145,10 @@ The root conversation session plans and delegates; it never directly edits sourc
 
 ## Developer Workflows
 
-Once injected into an Android project, AHA orchestrates everyday engineering through Antigravity:
+The following examples use Antigravity paths. For Codex, use `.codex/` for scripts, rules and state. Skills stay under `.agents/skills/`.
 
 ### 1. Feature Implementation & Bug Fixing
-Prompt Antigravity naturally:
+Describe the task in your coding assistant.
 > *"Implement the Profile screen with ViewBinding and ShapeView"*  
 > *"Fix the race condition in AuthRepository"*
 
